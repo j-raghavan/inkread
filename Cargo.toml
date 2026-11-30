@@ -64,7 +64,7 @@ quick-xml = "0.42"
 # headless renderer; the `png` feature pulls only tiny-skia (at 0.11, a second minor alongside our
 # own 0.12 — an accepted cost of the 1.76-MSRV pin). Bundles STIX Two Math (OFL) — see
 # inkread-daily/assets/NOTICE.md.
-latex-rust = { version = "=2.1.1", default-features = false, features = ["png"] }
+latex-rust = { version = "=3.0.3", default-features = false, features = ["png"] }
 # RSS/Atom/JSON-feed model shared by inkread-daily (#66) and inkread-opds (ADR-INKREAD-0016) — OPDS
 # is Atom plus link relations, and feed-rs already carries each link's rel, media type and length.
 feed-rs = "2.3.1"
