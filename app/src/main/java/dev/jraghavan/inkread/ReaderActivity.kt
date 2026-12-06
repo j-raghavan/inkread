@@ -303,9 +303,10 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
         override fun dismissSelectionToolbar() = selectionToolbar.dismiss()
         override fun defineWord(page: Int, nx: Float, ny: Float) = dict.defineWord(page, nx, ny)
         override fun defineSelectionText(text: String) = dict.defineSelectionText(text)
-        override fun addDigest(page: Int, boundsNorm: FloatArray) = digest.addDigest(page, boundsNorm)
-        override fun addDigestText(page: Int, text: String, boundsNorm: FloatArray?) =
-            digest.addDigestText(page, text, boundsNorm)
+        override fun addDigest(page: Int, boundsNorm: FloatArray, onAdded: (List<SelBox>) -> Unit) =
+            digest.addDigest(page, boundsNorm, onAdded)
+        override fun addDigestText(page: Int, text: String, boundsNorm: FloatArray?, onAdded: () -> Unit) =
+            digest.addDigestText(page, text, boundsNorm, onAdded)
         override fun diag(msg: () -> String) = this@ReaderActivity.diag(msg)
     })
 
