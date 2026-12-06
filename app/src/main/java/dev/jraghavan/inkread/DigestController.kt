@@ -120,7 +120,7 @@ class DigestController(private val host: Host) {
         val values = ContentValues().apply {
             put(COL_CONTENT, content)
             put(COL_SOURCE_TYPE, SOURCE_TYPE_DOCUMENT)
-            put(COL_SOURCE_PATH, srcPath)
+            put(COL_SOURCE_PATH, File(srcPath).name)
             put(COL_SOURCE_PAGE, page.toString())
             put(COL_METADATA, buildMetadata(srcPath, page, anchorJson))
         }

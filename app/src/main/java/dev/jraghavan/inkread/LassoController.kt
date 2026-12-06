@@ -492,7 +492,20 @@ class LassoController(private val host: Host) {
                 if (newIds.isNotEmpty()) setSelection(newIds) else runOnUiThread { showSelectionToolbar() }
             }
             // Save the PDF text under the selection into the Supernote Digest; keep the selection up.
-            SelAction.DIGEST -> if (ids.isNotEmpty()) host.addDigest(host.currentPage, selectionBounds.copyOf())
+            SelAction.DIGEST -> if (ids.isNotEmpty()) {
+    host.addDigest(host.currentPage, selectionBounds.copyOf())
+    // Draw a light-grey underline under the selection bounds as visual marker
+    host.overlayOnPage { canvas ->
+        val paint = Paint().apply { color = Color.LTGRAY; style = Paint.Style.FILL }
+        // Convert normalized selection bounds to view coordinates
+        val left = host.nToVx(selectionBounds[0])
+        val top = host.nToVy(selectionBounds[1])
+        val right = host.nToVx(selectionBounds[2])
+        val bottom = host.nToVy(selectionBounds[3])
+        // Draw a thin rectangle (underline) at the bottom of the selection
+        canvas.drawRect(left, bottom - 5f, right, bottom, paint)
+    }
+}
         }
     }
 
