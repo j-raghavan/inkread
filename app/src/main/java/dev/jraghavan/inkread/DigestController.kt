@@ -52,31 +52,34 @@ class DigestController(private val host: Host) {
     /**
      * Save the lasso selection on [page] (bounds in normalized doc coords `[nx0,ny0,nx1,ny1]`) to the
      * Digest. Extracts the PDF text under the selection on the engine thread (native), then inserts
-     * via the Knowledge provider. No-ops with a toast when there's nothing to save.
+     * via the Knowledge provider. No-ops with a toast when there's nothing to save. [onAdded] runs on
+     * the engine thread only on a successful insert, handed the extracted line boxes to mark.
      */
-    fun addDigest(page: Int, boundsNorm: FloatArray, onAdded: () -> Unit) {
+    fun addDigest(page: Int, boundsNorm: FloatArray, onAdded: (List<SelBox>) -> Unit) {
         val path = host.currentDocPath
         if (path == null || host.docHandle == 0L || boundsNorm.size != 4) {
             toast("Nothing to add to Digest")
             return
         }
         host.engineExecute {
-            val text = try {
+            val sel = try {
                 WireCodec.decodeSelection(
                     NativeBridge.nativeTextInRect(
                         host.docHandle, page, boundsNorm[0], boundsNorm[1], boundsNorm[2], boundsNorm[3],
                     ),
-                ).text.trim()
+                )
             } catch (e: RuntimeException) {
-                Log.e(TAG, "textInRect failed: ${e.message}"); ""
+                Log.e(TAG, "textInRect failed: ${e.message}"); null
             }
-            if (text.isEmpty()) {
+            if (sel == null || sel.text.isBlank()) {
                 toast("No selectable text under the selection")
                 return@engineExecute
             }
-            val ok = insertDigest(path, page, text, selectionAnchor(page, boundsNorm))
-            if (ok) onAdded() // leave the visual mark only when the entry was actually stored
-            reportAdded(ok)
+            val ok = insertDigest(path, page, sel.text.trim(), selectionAnchor(page, boundsNorm))
+            reportAdded(ok) // confirm first, so a throw in the caller's mark can't swallow the dialog
+            // Mark only when the entry was actually stored; hand back the extracted line boxes so the
+            // caller underlines exactly the text that was captured.
+            if (ok) onAdded(sel.boxes)
         }
     }
 
@@ -84,6 +87,7 @@ class DigestController(private val host: Host) {
      * Save already-selected text on [page] to the Digest. Used by the printed-text lasso path, which
      * has resolved the selection itself — so no native extraction is needed, just the insert.
      * [boundsNorm] (the selection's normalized bounding rect, or null) yields the reflow-stable anchor.
+     * [onAdded] runs on the engine thread only on a successful insert.
      */
     fun addDigestText(page: Int, content: String, boundsNorm: FloatArray?, onAdded: () -> Unit) {
         val path = host.currentDocPath
@@ -94,8 +98,8 @@ class DigestController(private val host: Host) {
         }
         host.engineExecute {
             val ok = insertDigest(path, page, text, boundsNorm?.let { selectionAnchor(page, it) })
+            reportAdded(ok) // confirm first, so a throw in the caller's mark can't swallow the dialog
             if (ok) onAdded() // leave the visual mark only when the entry was actually stored
-            reportAdded(ok)
         }
     }
 

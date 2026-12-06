@@ -99,11 +99,13 @@ class LassoController(private val host: Host) {
         fun defineSelectionText(text: String)
 
         /** Save the lasso selection to the Digest; [onAdded] runs on the engine thread only if the
-         *  entry was actually stored (so the caller can leave a visual mark without faking one on a
-         *  no-op or a device without the Digest provider). */
-        fun addDigest(page: Int, boundsNorm: FloatArray, onAdded: () -> Unit)
+         *  entry was actually stored (so the caller can mark the text without faking a mark on a
+         *  no-op or a device without the Digest provider). It is handed the printed-text line boxes
+         *  the save extracted, so the caller can underline exactly what was captured. */
+        fun addDigest(page: Int, boundsNorm: FloatArray, onAdded: (List<SelBox>) -> Unit)
 
-        /** As [addDigest], for already-resolved printed text. [onAdded] fires on success only. */
+        /** As [addDigest], for already-resolved printed text (the caller already holds its boxes).
+         *  [onAdded] fires on success only. */
         fun addDigestText(page: Int, text: String, boundsNorm: FloatArray?, onAdded: () -> Unit)
 
         /** Verbose diagnostic log, gated by the shell's `DIAG` flag. */
@@ -401,66 +403,49 @@ class LassoController(private val host: Host) {
     }
 
     /**
-     * Highlight circled printed text by laying one translucent highlighter stroke across each text
-     * box (engine thread) — reusing the ink highlighter's persistence + PDF export path, so no new
-     * annotation subsystem is needed. The band width matches the line height; colour follows the
-     * highlighter's current swatch.
-     */
-    private fun highlightTextBoxes(sel: Selection) {
-        if (host.docHandle == 0L || sel.boxes.isEmpty()) return
-        val color = host.highlightColor
-        try {
-            for (b in sel.boxes) {
-                val midY = (b.y0 + b.y1) / 2f
-                val widthNorm = (b.y1 - b.y0) * host.viewH / host.viewW.coerceAtLeast(1) // line height as a page-space width
-                NativeBridge.nativeInkBeginStroke(host.docHandle, ReaderActivity.CORE_TOOL_HIGHLIGHTER, color, widthNorm, System.currentTimeMillis())
-                NativeBridge.nativeInkAddPoint(host.docHandle, b.x0, midY, 1.0f, Float.NaN, Float.NaN, 0)
-                NativeBridge.nativeInkAddPoint(host.docHandle, b.x1, midY, 1.0f, Float.NaN, Float.NaN, 0)
-                NativeBridge.nativeInkEndStroke(host.docHandle)
-            }
-            host.scheduleInkFlush() // deferred autosave: persist the baked bands on the trailing debounce
-            host.diag { "DIAG highlighted ${sel.boxes.size} text boxes" }
-        } catch (e: RuntimeException) {
-            Log.e(TAG, "text highlight failed: ${e.message}")
-        }
-        host.clearFirmwareInk(); host.repaintPanel()
-    }
-
-    /**
-     * Mark text sent to the Digest with a persistent light-grey underline under each [boxes] rect
-     * (page-normalized), so the reader can see what was already captured (#318). Reuses the core
-     * highlighter stroke path exactly as [highlightTextBoxes] does, so the mark autosaves to the
-     * `.inkread` sidecar, survives page turns and reopening, and travels into a PDF export — with no
-     * new annotation subsystem. The colour is a fixed light grey (distinct from the user's
-     * highlighter swatch, per #318) and the band is a thin underline rather than a full-height fill.
+     * Lay one translucent highlighter stroke across each text [boxes] rect (page-normalized) through
+     * the core ink highlighter, the shared mechanism behind both printed-text highlighting and the
+     * digest mark, so both autosave to the `.inkread` sidecar, survive page turns and reopening, and
+     * travel into a PDF export with no new annotation subsystem. [color] is RGBA-packed
+     * (`r<<24|g<<16|b<<8|a`, as in [ReaderActivity.INK_COLOR_BLACK]); [widthFrac] sets the band
+     * thickness as a fraction of the line height (`1.0` = a full-line highlight, a small value = an
+     * underline); [yFrac] places the band centre down the line (`0.5` = middle, `→1.0` = baseline).
      * Engine thread.
      */
-    private fun markDigestBoxes(boxes: List<SelBox>) {
+    private fun layHighlighterBand(boxes: List<SelBox>, color: Int, widthFrac: Float, yFrac: Float) {
         if (host.docHandle == 0L || boxes.isEmpty()) return
         try {
             for (b in boxes) {
-                // Match highlightTextBoxes' line-height→page-space-width conversion, then thin it to an
-                // underline and sit it just inside the box bottom.
-                val bandNorm = DIGEST_UNDERLINE_FRAC * (b.y1 - b.y0) * host.viewH / host.viewW.coerceAtLeast(1)
-                val y = b.y1 - (b.y1 - b.y0) * DIGEST_UNDERLINE_INSET_FRAC
-                NativeBridge.nativeInkBeginStroke(host.docHandle, ReaderActivity.CORE_TOOL_HIGHLIGHTER, DIGEST_MARK_COLOR, bandNorm, System.currentTimeMillis())
+                val widthNorm = widthFrac * (b.y1 - b.y0) * host.viewH / host.viewW.coerceAtLeast(1) // line height → page-space width
+                val y = b.y0 + yFrac * (b.y1 - b.y0)
+                NativeBridge.nativeInkBeginStroke(host.docHandle, ReaderActivity.CORE_TOOL_HIGHLIGHTER, color, widthNorm, System.currentTimeMillis())
                 NativeBridge.nativeInkAddPoint(host.docHandle, b.x0, y, 1.0f, Float.NaN, Float.NaN, 0)
                 NativeBridge.nativeInkAddPoint(host.docHandle, b.x1, y, 1.0f, Float.NaN, Float.NaN, 0)
                 NativeBridge.nativeInkEndStroke(host.docHandle)
             }
-            host.scheduleInkFlush()
-            host.diag { "DIAG digest-marked ${boxes.size} boxes" }
+            host.scheduleInkFlush() // deferred autosave: persist the baked bands on the trailing debounce
         } catch (e: RuntimeException) {
-            Log.e(TAG, "digest mark failed: ${e.message}")
+            Log.e(TAG, "highlighter band failed: ${e.message}")
         }
         host.clearFirmwareInk(); host.repaintPanel()
     }
 
-    /** Digest mark for the ink-toolbar path, which carries a single selection [bounds] `[x0,y0,x1,y1]`
-     *  (page-normalized) rather than per-line text boxes. Engine thread. */
-    private fun markDigestRect(bounds: FloatArray) {
-        if (bounds.size != 4) return
-        markDigestBoxes(listOf(SelBox(bounds[0], bounds[1], bounds[2], bounds[3])))
+    /** Highlight circled printed text with a full-line translucent band in the highlighter's current
+     *  swatch (engine thread). */
+    private fun highlightTextBoxes(sel: Selection) {
+        layHighlighterBand(sel.boxes, host.highlightColor, widthFrac = 1.0f, yFrac = 0.5f)
+        host.diag { "DIAG highlighted ${sel.boxes.size} text boxes" }
+    }
+
+    /**
+     * Mark text sent to the Digest with a persistent light-grey underline under each [boxes] rect,
+     * so the reader can see what was already captured (#318). A thin band (a fraction of the line
+     * height) near the baseline, in a fixed light grey distinct from the user's highlighter swatch.
+     * Engine thread.
+     */
+    private fun markDigestBoxes(boxes: List<SelBox>) {
+        layHighlighterBand(boxes, DIGEST_MARK_COLOR, widthFrac = DIGEST_UNDERLINE_FRAC, yFrac = 1f - DIGEST_UNDERLINE_INSET_FRAC)
+        host.diag { "DIAG digest-marked ${boxes.size} boxes" }
     }
 
     /** Adopt `ids` as the selection, refresh the box, and show/update the selection toolbar (engine). */
@@ -534,11 +519,10 @@ class LassoController(private val host: Host) {
                 val newIds = try { NativeBridge.nativeInkPaste(host.docHandle, PASTE_OFFSET, PASTE_OFFSET) } catch (e: RuntimeException) { IntArray(0) }
                 if (newIds.isNotEmpty()) setSelection(newIds) else runOnUiThread { showSelectionToolbar() }
             }
-            // Save the PDF text under the selection into the Supernote Digest, and leave a persistent
-            // light-grey underline over the selection so the reader can see what was captured (#318).
+            // Save the PDF text under the selection into the Supernote Digest, then underline the
+            // printed-text lines it actually captured so the reader can see what was digested (#318).
             SelAction.DIGEST -> if (ids.isNotEmpty()) {
-                val bounds = selectionBounds.copyOf()
-                host.addDigest(host.currentPage, bounds) { markDigestRect(bounds) }
+                host.addDigest(host.currentPage, selectionBounds.copyOf()) { markDigestBoxes(it) }
             }
         }
     }
@@ -671,8 +655,9 @@ class LassoController(private val host: Host) {
         const val PASTE_OFFSET = 0.03f
 
         /** Digest-mark colour (#318): a fixed light grey, kept distinct from the user's highlighter
-         *  swatch so a digested passage reads differently from a hand highlight. */
-        const val DIGEST_MARK_COLOR = 0xFFBDBDBD.toInt()
+         *  swatch so a digested passage reads differently from a hand highlight. RGBA-packed
+         *  (`r<<24|g<<16|b<<8|a`) to match the native ink API, not Android ARGB. */
+        const val DIGEST_MARK_COLOR = 0xBDBDBDFF.toInt()
 
         /** Digest underline band thickness, as a fraction of the text line height (thin = underline,
          *  not a full-height highlight band). */
