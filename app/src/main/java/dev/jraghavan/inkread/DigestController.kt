@@ -54,7 +54,7 @@ class DigestController(private val host: Host) {
      * Digest. Extracts the PDF text under the selection on the engine thread (native), then inserts
      * via the Knowledge provider. No-ops with a toast when there's nothing to save.
      */
-    fun addDigest(page: Int, boundsNorm: FloatArray) {
+    fun addDigest(page: Int, boundsNorm: FloatArray, onAdded: () -> Unit) {
         val path = host.currentDocPath
         if (path == null || host.docHandle == 0L || boundsNorm.size != 4) {
             toast("Nothing to add to Digest")
@@ -74,7 +74,9 @@ class DigestController(private val host: Host) {
                 toast("No selectable text under the selection")
                 return@engineExecute
             }
-            reportAdded(insertDigest(path, page, text, selectionAnchor(page, boundsNorm)))
+            val ok = insertDigest(path, page, text, selectionAnchor(page, boundsNorm))
+            if (ok) onAdded() // leave the visual mark only when the entry was actually stored
+            reportAdded(ok)
         }
     }
 
@@ -83,7 +85,7 @@ class DigestController(private val host: Host) {
      * has resolved the selection itself — so no native extraction is needed, just the insert.
      * [boundsNorm] (the selection's normalized bounding rect, or null) yields the reflow-stable anchor.
      */
-    fun addDigestText(page: Int, content: String, boundsNorm: FloatArray?) {
+    fun addDigestText(page: Int, content: String, boundsNorm: FloatArray?, onAdded: () -> Unit) {
         val path = host.currentDocPath
         val text = content.trim()
         if (path == null || host.docHandle == 0L || text.isEmpty()) {
@@ -91,7 +93,9 @@ class DigestController(private val host: Host) {
             return
         }
         host.engineExecute {
-            reportAdded(insertDigest(path, page, text, boundsNorm?.let { selectionAnchor(page, it) }))
+            val ok = insertDigest(path, page, text, boundsNorm?.let { selectionAnchor(page, it) })
+            if (ok) onAdded() // leave the visual mark only when the entry was actually stored
+            reportAdded(ok)
         }
     }
 
@@ -120,7 +124,7 @@ class DigestController(private val host: Host) {
         val values = ContentValues().apply {
             put(COL_CONTENT, content)
             put(COL_SOURCE_TYPE, SOURCE_TYPE_DOCUMENT)
-            put(COL_SOURCE_PATH, File(srcPath).name)
+            put(COL_SOURCE_PATH, srcPath)
             put(COL_SOURCE_PAGE, page.toString())
             put(COL_METADATA, buildMetadata(srcPath, page, anchorJson))
         }
