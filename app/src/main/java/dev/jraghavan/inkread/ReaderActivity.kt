@@ -1839,12 +1839,29 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
      *  Latest wins: the task reads the live zoom/pan when it runs, so if a newer zoom or pan was
      *  queued behind it (a burst of +/- taps, a pan right after a pinch) this one would only render
      *  and flash a frame that is immediately replaced. It skips instead, and the newest task alone
-     *  renders — one pdfium render and one panel refresh per burst rather than one per input. */
-    private fun applyZoom() {
+     *  renders — one pdfium render and one panel refresh per burst rather than one per input.
+     *
+     *  [live] is false for a one-shot step (double-tap, the −/+ buttons): with no motion to pay for
+     *  the fast mode's dithered frame, the step goes straight to the quality mode, as one crisp
+     *  render and one refresh. Unless a gesture is still settling: then it joins that interaction,
+     *  so the panel doesn't switch modes twice in a row. */
+    private fun applyZoom(live: Boolean = true) {
         // Any zoom/pan change (pinch, +/- buttons, double-tap, pan) cancels a deferred centre menu so
         // it can't pop the bar open after a zoom (#54). UI-thread; safe before the engine post.
         mainHandler.removeCallbacks(pendingCentreMenu)
         if (zoom > 1f) lastUsedZoom = zoom
+        if (!live && !coreInteractive) {
+            val gen = zoomGen.incrementAndGet()
+            engine.execute {
+                if (gen != zoomGen.get()) return@execute // superseded by a newer zoom/pan
+                if (docHandle != 0L) {
+                    try { NativeBridge.nativeSetZoom(docHandle, zoom, panX, panY) } catch (e: RuntimeException) {}
+                }
+                renderAndBlit(deferLinks = true)
+                refreshPanel()
+            }
+            return
+        }
         beginInteraction()
         val gen = zoomGen.incrementAndGet()
         engine.execute {
@@ -2076,7 +2093,7 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
         zoom = next
         if (ZoomPolicy.isFit(zoom)) { panX = 0f; panY = 0f }
         Log.i(TAG, "zoom: $from → $zoom" + if (from == zoom) " (at the limit)" else "")
-        applyZoom()
+        applyZoom(live = false)
     }
 
     /**
@@ -2088,7 +2105,7 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
         if (!magnifiable) return // reflowable view: a double-tap can't magnify (#61)
         if (zoom > 1f) {
             zoom = 1f; panX = 0f; panY = 0f
-            applyZoom()
+            applyZoom(live = false)
             return
         }
         minimap.captureFitThumb(bitmap) // grab the fit thumb before leaving fit (for the zoom minimap)
@@ -2098,7 +2115,7 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
         // under the same finger — one implementation, in [ViewTransform.panAnchoring].
         val (px, py) = transform.panAnchoring(nx, ny, fx, fy)
         panX = px; panY = py
-        applyZoom()
+        applyZoom(live = false)
     }
 
     /** True if `(x, y)` continues a recent tap into a double-tap (within [DOUBLE_TAP_MS] and
@@ -2125,13 +2142,15 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
     private var lastPreviewMs = 0L
     private val previewPaint = Paint().apply { isFilterBitmap = true }
 
-    /** Throttle live previews so e-ink isn't asked to refresh faster than it can. */
+    /** Throttle live previews so e-ink isn't asked to refresh faster than it can. [block] queues
+     *  its frame on the engine (the minimap drag's [applyZoom]), so the pacer is fed from the
+     *  engine too, queued behind that frame: it reads this frame's buffer wait, not an earlier one. */
     private inline fun throttledPreview(block: () -> Unit) {
         val now = SystemClock.uptimeMillis()
         if (now - lastPreviewMs >= framePacer.intervalMs) {
             lastPreviewMs = now
             block()
-            framePacer.onFrame(lastLockWaitMs)
+            engine.execute { framePacer.onFrame(lastLockWaitMs) }
         }
     }
 
