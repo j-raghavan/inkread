@@ -32,6 +32,7 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -359,6 +360,11 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
     private var fingerDownY = 0f
     private var fingerMoved = false
     private var fingerLookupFired = false
+    /** The view when a zoomed drag began; the drag's pan is always computed from it (see [livePan]). */
+    private var dragBase: ViewTransform? = null
+    /** A live pan frame is on the engine; a newer finger position waits for it (see [livePan]). */
+    private val livePanBusy = AtomicBoolean(false)
+    @Volatile private var livePanDirty = false
     private var lastFingerMoveMs = 0L
     /** Latched for the whole finger gesture once it reads as a palm (at DOWN, or grown into one on a
      *  later MOVE). Distinct from [fingerMoved]: the zoomed-in pan path treats `fingerMoved` as "the
@@ -503,7 +509,8 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
                 // Latch once this gesture goes multi-pointer: after a pinch, a 2→1 lift leaves the
                 // surviving finger with the original down's stale origin, so its trailing pan must be
                 // suppressed until a fresh DOWN (#49). Set in BOTH branches below via this single check.
-                if (event.pointerCount > 1) gestureWasMultiTouch = true
+                // A drag turning into a pinch keeps the pan reached so far; the pinch takes it from here.
+                if (event.pointerCount > 1) { gestureWasMultiTouch = true; dragBase = null }
                 // Pinch-zoom must not fire while writing: the resting hand registers as a 2-finger
                 // contact and the ScaleGestureDetector would zoom the page out from under the pen.
                 // Gate on pen-proximity ONLY: on this hardware a firm pinch fingertip reports a
@@ -1253,7 +1260,10 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
         // biggest cost. Deduped so chrome repaints of the same page don't re-enqueue.
         // Zoomed: warm the gray tiles around the view and the top of the next page instead, so the
         // next pan or zoomed turn composes from memory (one idle slice at a time — see warmZoomTiles).
-        if (!ZoomPolicy.isFit(zoom)) startZoomWarm()
+        if (!ZoomPolicy.isFit(zoom)) {
+            ensureFitBackdrop()
+            startZoomWarm()
+        }
         val ahead = PrefetchPolicy.nextPage(currentPage, lastTurnDir, pageCount, zoom, lastPrefetchedPage)
         if (ahead != null) {
             lastPrefetchedPage = ahead
@@ -1405,6 +1415,7 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
         fingerIsPalm = false
         fingerDownX = e.x; fingerDownY = e.y
         fingerMoved = false; fingerLookupFired = false
+        dragBase = null
         lastFingerMoveMs = SystemClock.uptimeMillis()
         // When zoomed in, a one-finger drag pans (handled on UP) — don't arm long-press lookup.
         if (zoom <= 1f) {
@@ -1422,22 +1433,23 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
         // re-checking size every MOVE would make one spurious sample kill the swipe (#49 review).
         if (fingerIsPalm || penActiveForPinch()) {
             fingerIsPalm = true
+            abortLivePan()
             return
         }
         // After a pinch, the surviving finger's origin is stale — don't pan until a fresh gesture.
-        if (gestureWasMultiTouch) return
+        if (gestureWasMultiTouch) { abortLivePan(); return }
         lastFingerMoveMs = SystemClock.uptimeMillis()
         if (!fingerMoved && kotlin.math.hypot(e.x - fingerDownX, e.y - fingerDownY) > FINGER_MOVE_SLOP_PX) {
             fingerMoved = true
             mainHandler.removeCallbacks(fingerLongPress)
         }
         if (fingerMoved && zoom > 1f) {
-            throttledPreview {
-                // Preview exactly the pan UP will commit (clamped to the page), so the drag stops at
-                // the edge instead of overshooting and snapping back.
-                val (px, py) = transform.panAfterDrag(e.x - fingerDownX, e.y - fingerDownY)
-                previewTo(transform.withPan(px, py))
-            }
+            // Show the real view at the finger's pan (clamped to the page, so it stops at the edge),
+            // composed from the cached gray tiles — no blank band where the old bitmap ends, no flash.
+            val base = dragBase ?: transform.also { dragBase = it }
+            val (px, py) = base.panAfterDrag(e.x - fingerDownX, e.y - fingerDownY)
+            panX = px; panY = py
+            livePan()
         }
     }
 
@@ -1463,10 +1475,10 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
                 return
             }
         }
-        if (fingerIsPalm || penActiveForPinch()) { fingerIsPalm = false; return }
+        if (fingerIsPalm || penActiveForPinch()) { fingerIsPalm = false; abortLivePan(); return }
         // After a pinch, a 2→1 lift leaves a stale origin: commit no pan/tap for the trailing finger
         // (a fresh DOWN clears this latch and restarts clean panning) (#49).
-        if (gestureWasMultiTouch) return
+        if (gestureWasMultiTouch) { abortLivePan(); return }
         // Zoomed in: a drag pans the page; a still tap in the L/R edge zone turns the page while
         // KEEPING the zoom (#52), so a zoomed reader advances without zooming out and back. The core
         // preserves zoom + column and resets to the top of the new page on a turn; mirror that
@@ -1474,7 +1486,9 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
         // stays a no-op while zoomed (it's content, not the menu).
         if (zoom > 1f) {
             if (fingerMoved) {
-                val (px, py) = transform.panAfterDrag(e.x - fingerDownX, e.y - fingerDownY)
+                val base = dragBase ?: transform
+                dragBase = null
+                val (px, py) = base.panAfterDrag(e.x - fingerDownX, e.y - fingerDownY)
                 panX = px; panY = py
                 applyZoom()
             } else {
@@ -1817,6 +1831,39 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
         mainHandler.postDelayed(zoomSettleRefresh, ZOOM_SETTLE_MS)
     }
 
+    /**
+     * One live frame of a zoomed drag at the current [panX]/[panY]. At most one frame is on the
+     * engine at a time: a finger position that arrives meanwhile marks the frame dirty and is drawn
+     * as soon as the running one lands, so the panel shows the newest position at the pace the
+     * render + EPD can sustain, never a backlog. Each frame composes from the warm gray tiles
+     * (~30 ms core) and is posted without a flash; UP commits the final pan via [applyZoom].
+     */
+    private fun livePan() {
+        if (!livePanBusy.compareAndSet(false, true)) { livePanDirty = true; return }
+        livePanDirty = false
+        val z = zoom; val px = panX; val py = panY
+        val gen = zoomGen.incrementAndGet()
+        engine.execute {
+            try {
+                if (gen == zoomGen.get() && docHandle != 0L) {
+                    try { NativeBridge.nativeSetZoom(docHandle, z, px, py) } catch (e: RuntimeException) {}
+                    renderAndBlit(deferLinks = true)
+                }
+            } finally {
+                livePanBusy.set(false)
+            }
+            if (livePanDirty) mainHandler.post { if (dragBase != null) livePan() }
+        }
+    }
+
+    /** A drag that turned out to be a palm or a pinch: put the view back where the drag began. */
+    private fun abortLivePan() {
+        val base = dragBase ?: return
+        dragBase = null
+        panX = base.panX; panY = base.panY
+        applyZoom()
+    }
+
     /** The single clean-up flash after a run of zoom/pan steps (see [applyZoom]). */
     private val zoomSettleRefresh = Runnable { engine.execute { refreshPanel() } }
 
@@ -1927,6 +1974,8 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
     private var liveScale = 1f
     private var focusX = 0f
     private var focusY = 0f
+    private var liveFocusX = 0f
+    private var liveFocusY = 0f
     private var lastPreviewMs = 0L
     private val previewPaint = Paint().apply { isFilterBitmap = true }
 
@@ -1939,7 +1988,60 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
     /** Live-preview [target] by moving the bitmap on screen (see [ViewTransform.previewTo]). */
     private fun previewTo(target: ViewTransform) {
         val (k, dx, dy) = transform.previewTo(target)
-        previewBitmap(android.graphics.Matrix().apply { postScale(k, k); postTranslate(dx, dy) })
+        val m = android.graphics.Matrix().apply { postScale(k, k); postTranslate(dx, dy) }
+        // Zooming out shrinks the rendered view and uncovers the page around it: paint the whole
+        // page underneath (the fit backdrop, placed where `target` puts the page) so the reader sees
+        // the page they are zooming out to rather than blank margins.
+        val backdrop = fitBackdrop?.takeIf { k < 1f && fitBackdropPage == currentPage }
+        if (backdrop == null) { previewBitmap(m); return }
+        val bm = android.graphics.Matrix().apply {
+            postScale(target.zoom, target.zoom)
+            postTranslate(-target.panX * target.overX, -target.panY * target.overY)
+        }
+        val bmp = bitmap ?: return
+        blit { c ->
+            c.drawColor(Color.WHITE)
+            c.drawBitmap(backdrop, bm, previewPaint)
+            c.drawBitmap(bmp, m, previewPaint)
+        }
+    }
+
+    /** The current page rendered at fit, kept while zoomed in for the pinch zoom-out preview. */
+    private var fitBackdrop: Bitmap? = null
+    @Volatile private var fitBackdropPage = -1
+
+    /**
+     * Render the current page at fit into [fitBackdrop] if it holds another page (engine thread).
+     * Queued after a zoomed render, so it never delays what the reader is looking at; the core
+     * caches fit renders, so after a turn or a zoom-in from fit it is mostly a copy.
+     */
+    private fun ensureFitBackdrop() {
+        val page = currentPage
+        if (fitBackdropPage == page) return
+        engine.execute {
+            val handle = docHandle
+            val buf = renderBuffer ?: return@execute
+            val bmp = bitmap ?: return@execute
+            if (handle == 0L || ZoomPolicy.isFit(zoom) || currentPage != page || fitBackdropPage == page) return@execute
+            val z = zoom; val px = panX; val py = panY
+            try {
+                NativeBridge.nativeSetZoom(handle, 1f, 0f, 0f)
+                buf.clear()
+                NativeBridge.nativeRenderPage(handle, buf)
+            } catch (e: RuntimeException) {
+                Log.e(TAG, "fit backdrop render failed: ${e.message}"); return@execute
+            } finally {
+                runCatching { NativeBridge.nativeSetZoom(handle, z, px, py) }
+            }
+            val bd = fitBackdrop?.takeIf { it.width == bmp.width && it.height == bmp.height }
+                ?: Bitmap.createBitmap(bmp.width, bmp.height, bmp.config ?: Bitmap.Config.ARGB_8888).also {
+                    fitBackdrop?.recycle(); fitBackdrop = it
+                }
+            fitBackdropPage = -1
+            buf.rewind()
+            bd.copyPixelsFromBuffer(buf)
+            fitBackdropPage = page
+        }
     }
 
     /** Blit the cached page bitmap transformed by [m] — instant zoom/pan feedback, no re-render. */
@@ -1957,10 +2059,12 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
                 // (pinch out = larger, in = smaller), like KOReader. Fixed-layout views magnify.
                 pinchFont = !magnifiable
                 gestureStartZoom = zoom; liveScale = 1f; focusX = d.focusX; focusY = d.focusY
+                liveFocusX = focusX; liveFocusY = focusY
                 return true
             }
             override fun onScale(d: android.view.ScaleGestureDetector): Boolean {
                 liveScale *= d.scaleFactor
+                liveFocusX = d.focusX; liveFocusY = d.focusY
                 if (pinchFont) return true // font resize repaginates — too costly per frame; apply on end
                 throttledPreview {
                     // Preview the view the pinch would commit now — focal-anchored and clamped to
@@ -1968,7 +2072,9 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
                     val z = (gestureStartZoom * liveScale).coerceIn(1f, MAX_ZOOM_UI)
                     val nx = vToNx(focusX); val ny = vToNy(focusY)
                     val target = transform.withZoom(z)
-                    val (px, py) = target.panAnchoring(nx, ny, focusX, focusY)
+                    // Keep the pinched content under the fingers' midpoint as it moves, so the two
+                    // fingers pan while they zoom.
+                    val (px, py) = target.panAnchoring(nx, ny, liveFocusX, liveFocusY)
                     previewTo(target.withPan(px, py))
                 }
                 return true
@@ -1990,10 +2096,10 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
                 if (ZoomPolicy.isFit(newZoom)) {
                     zoom = 1f; panX = 0f; panY = 0f
                 } else {
-                    // Anchor the pinched point: keep the content under the focal point fixed.
+                    // Anchor the pinched point under where the fingers ended (zoom + two-finger pan).
                     val nx = vToNx(focusX); val ny = vToNy(focusY) // uses the pre-zoom factor
                     zoom = newZoom
-                    val (px, py) = transform.panAnchoring(nx, ny, focusX, focusY)
+                    val (px, py) = transform.panAnchoring(nx, ny, liveFocusX, liveFocusY)
                     panX = px; panY = py
                 }
                 applyZoom()
