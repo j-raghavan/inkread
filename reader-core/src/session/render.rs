@@ -49,6 +49,9 @@ impl ReaderSession {
             )));
         }
         if self.zoom > 1.0 + 1e-3 {
+            // Only a magnified frame clears the soft mark: a fit render in between (the shell's
+            // zoom-out backdrop) must not hide that the zoomed view on screen still needs a crisp one.
+            self.last_render_partial = false;
             // Magnified view: content is buf*zoom; show a buf-sized window panned over the overscan.
             // (Render quality is not applied during a transient pinch-zoom.) On a gray panel the
             // magnified page is held as gray tiles, so a pan over pixels already rendered is a copy
@@ -196,6 +199,42 @@ impl ReaderSession {
     pub(super) fn invalidate_render_cache(&mut self) {
         self.caches.render().clear();
         self.caches.zoom_tiles().clear();
+        self.fit_gray = None;
+    }
+
+    /// Enter or leave a live gesture (see the `interactive` field). Returns whether the last frame
+    /// drawn was soft — leaving a gesture on a soft frame means the shell must render once more,
+    /// which (no longer interactive) fills the missing tiles crisp.
+    pub fn set_interactive(&mut self, on: bool) -> bool {
+        self.interactive = on;
+        self.last_render_partial
+    }
+
+    /// Make sure [`Self::fit_gray`] holds the current page; `Ok(false)` if the document has no gray
+    /// zoom path (the soft fill is then unavailable and the caller renders as usual). Half the view's
+    /// size: a quarter of a full fit render's cost, and the fill is a soft stand-in either way.
+    fn ensure_fit_gray(&mut self) -> CoreResult<bool> {
+        use crate::render::zoom_tiles::ContentRect;
+        if matches!(&self.fit_gray, Some((p, ..)) if *p == self.page) {
+            return Ok(true);
+        }
+        let vw = (self.viewport.width / 2).max(1);
+        let vh = (self.viewport.height / 2).max(1);
+        let mut g = vec![0u8; (vw as usize) * (vh as usize)];
+        let rect = ContentRect {
+            x: 0,
+            y: 0,
+            w: vw,
+            h: vh,
+        };
+        if !self
+            .document
+            .render_zoom_gray(self.page, vw, vh, 1.0, rect, &mut g)?
+        {
+            return Ok(false);
+        }
+        self.fit_gray = Some((self.page, vw, vh, g));
+        Ok(true)
     }
 
     /// The magnified window's top-left in content pixels for the current zoom + pan — the one
@@ -235,6 +274,25 @@ impl ReaderSession {
         if tiles.compose(&geo, page, zm, off_x, off_y, buf, &lut) {
             return Ok(true);
         }
+        if self.interactive && self.ensure_fit_gray()? {
+            let (fw, fh, fit) = match &self.fit_gray {
+                Some((_, w, h, g)) => (*w, *h, g.as_slice()),
+                None => (0, 0, &[][..]),
+            };
+            let missing = self.caches.zoom_tiles().compose_soft(
+                &geo,
+                page,
+                zm,
+                off_x,
+                off_y,
+                buf,
+                &lut,
+                (fit, fw, fh),
+            );
+            self.last_render_partial = missing > 0;
+            return Ok(true);
+        }
+        let tiles = self.caches.zoom_tiles();
         let needed = geo.tiles_for_window(off_x, off_y);
         let missing: Vec<(u32, u32)> = needed
             .iter()
@@ -340,6 +398,7 @@ impl ReaderSession {
         if !self.gray_panel || self.zoom <= 1.0 + 1e-3 || !self.document.is_magnifiable() {
             return Ok(false);
         }
+        self.ensure_fit_gray()?; // the soft stand-in for a gesture over cold tiles
         let (vw, vh) = (self.viewport.width, self.viewport.height);
         let geo = ZoomGeometry::new(vw, vh, self.zoom);
         let (off_x, off_y) = self.zoom_offset();
@@ -386,6 +445,9 @@ impl ReaderSession {
         if !self.gray_panel || zoom <= 1.0 + 1e-3 || !self.document.is_magnifiable() {
             return Ok(false);
         }
+        // The soft stand-in a live gesture shows over cold tiles comes first: warm, it costs the
+        // gesture nothing.
+        self.ensure_fit_gray()?;
         let (vw, vh) = (self.viewport.width, self.viewport.height);
         let geo = ZoomGeometry::new(vw, vh, zoom);
         let (cx, cy) = ((geo.content_w / 2) as i32, (geo.content_h / 2) as i32);

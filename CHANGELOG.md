@@ -48,6 +48,10 @@ number is given in parentheses.
   the page moves, so pans and pinches update much more fluidly; once you stop for a moment the panel
   returns to your normal display mode with one clean refresh. Page turns and reading at rest are
   unchanged.
+- **Pinching or panning into a part of a zoomed PDF that is not rendered yet no longer stalls.**
+  During the gesture the missing area is filled at once from the whole page, scaled up (briefly
+  soft), and drawn sharp when you stop. The pinch preview is also drawn off the UI thread, so the
+  gesture keeps up with your fingers.
 - **Zoomed PDF reading is much faster on grayscale e-ink.** Zoomed views are drawn from cached
   gray tiles, so panning a zoomed page and turning a page while zoomed no longer re-render the
   page (a pan frame went from ~400 ms to ~50 ms on a Supernote Manta). A one-finger drag now shows

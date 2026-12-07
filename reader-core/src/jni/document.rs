@@ -411,6 +411,25 @@ pub extern "system" fn Java_dev_jraghavan_inkread_NativeBridge_nativePrefetchPag
 }
 
 // =====================================================================================
+// nativeSetInteractive(handle, on) : Boolean — enter/leave a live gesture. While on, a magnified
+// frame never waits on pdfium: missing zoom tiles are filled soft from the fit page. Returns whether
+// the last frame was soft, so the shell re-renders once (crisp) when the gesture settles.
+// =====================================================================================
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_jraghavan_inkread_NativeBridge_nativeSetInteractive<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    on: jboolean,
+) -> jboolean {
+    env.with_env(|env| -> jni::errors::Result<jboolean> {
+        let session = unsafe { session_mut(handle) }.map_err(|e| throw(env, &e))?;
+        Ok(session.set_interactive(on))
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+// =====================================================================================
 // nativeRenderPageToBitmap(handle, bitmap) : Boolean — render the current page straight into
 // an ARGB_8888 android.graphics.Bitmap's pixels (locked for the call), skipping the shell's
 // buffer→bitmap copy. Returns false — having drawn nothing — when the bitmap cannot be used

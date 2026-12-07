@@ -1871,6 +1871,24 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
     private fun beginInteraction() {
         mainHandler.removeCallbacks(interactionSettle)
         adapter.beginInteraction()
+        setCoreInteractive(true)
+    }
+
+    /** Whether the core is in its live-gesture mode (see [NativeBridge.nativeSetInteractive]). */
+    @Volatile private var coreInteractive = false
+
+    /** Queue the core's live-gesture mode ahead of the gesture's frames (the engine runs in order). */
+    private fun setCoreInteractive(on: Boolean) {
+        if (coreInteractive == on) return
+        coreInteractive = on
+        engine.execute { leaveOrEnterCoreInteractive(on) }
+    }
+
+    /** Engine thread. Returns whether the frame on screen is soft and needs a crisp re-render. */
+    private fun leaveOrEnterCoreInteractive(on: Boolean): Boolean {
+        val h = docHandle
+        if (h == 0L) return false
+        return try { NativeBridge.nativeSetInteractive(h, on) && !on } catch (e: RuntimeException) { false }
     }
 
     private fun scheduleInteractionEnd() {
@@ -1883,10 +1901,15 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
     private fun endInteractionNow() {
         mainHandler.removeCallbacks(interactionSettle)
         adapter.endInteraction()
+        setCoreInteractive(false)
     }
 
     private val interactionSettle = Runnable {
+        coreInteractive = false
         engine.execute {
+            // A frame drawn soft during the gesture (cold tiles filled from the fit page) is
+            // rendered crisp now, before the quality-mode refresh shows it.
+            if (leaveOrEnterCoreInteractive(false) && !ZoomPolicy.isFit(zoom)) renderAndBlit(deferLinks = true)
             adapter.endInteraction()
             refreshPanel()
         }
@@ -2100,9 +2123,42 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    /** Live-preview [target] by moving the bitmap on screen (see [ViewTransform.previewTo]). */
-    private fun previewTo(target: ViewTransform) {
+    /** A pinch is magnifying the view (between scale begin and end). */
+    @Volatile private var pinchActive = false
+    /** The newest pinch preview not drawn yet, and its on-screen move (computed on the UI thread). */
+    private class PinchFrame(val target: ViewTransform, val k: Float, val dx: Float, val dy: Float)
+    @Volatile private var pendingPinch: PinchFrame? = null
+    private val pinchQueued = AtomicBoolean(false)
+
+    /**
+     * Ask for a pinch preview of [target] (UI thread). The frame is drawn on the engine thread, so
+     * a blit waiting on the panel's buffer queue never stalls the gesture's touch events, and at
+     * the panel's pace ([FramePacer]): at most one is queued, and it draws the newest target when
+     * it runs, never a backlog.
+     */
+    private fun requestPinchPreview(target: ViewTransform) {
         val (k, dx, dy) = transform.previewTo(target)
+        pendingPinch = PinchFrame(target, k, dx, dy)
+        if (!pinchQueued.compareAndSet(false, true)) return
+        val wait = (nextLiveFrameAt - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+        mainHandler.postDelayed({ engine.execute { drawPinchPreview() } }, wait)
+    }
+
+    /** Engine thread: draw the newest pending pinch preview. */
+    private fun drawPinchPreview() {
+        pinchQueued.set(false)
+        val f = pendingPinch ?: return
+        if (!pinchActive) return
+        val start = SystemClock.elapsedRealtime()
+        nextLiveFrameAt = start + framePacer.intervalMs
+        previewTo(f.target, f.k, f.dx, f.dy)
+        framePacer.onFrame(lastLockWaitMs)
+        nextLiveFrameAt = start + framePacer.intervalMs
+    }
+
+    /** Live-preview [target] by moving the bitmap on screen by `(k, dx, dy)`, from
+     *  [ViewTransform.previewTo]. */
+    private fun previewTo(target: ViewTransform, k: Float, dx: Float, dy: Float) {
         val m = android.graphics.Matrix().apply { postScale(k, k); postTranslate(dx, dy) }
         // Zooming out shrinks the rendered view and uncovers the page around it: paint the whole
         // page underneath (the fit backdrop, placed where `target` puts the page) so the reader sees
@@ -2181,7 +2237,11 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
                 // Reflowable views can't magnify (#61, RR25-FR3); instead the pinch resizes the font
                 // (pinch out = larger, in = smaller), like KOReader. Fixed-layout views magnify.
                 pinchFont = !magnifiable
-                if (!pinchFont) beginInteraction()
+                if (!pinchFont) {
+                    beginInteraction()
+                    pinchActive = true
+                    warmGen.incrementAndGet() // pause the tile warm-up: the pinch has the engine
+                }
                 gestureStartZoom = zoom; liveScale = 1f; focusX = d.focusX; focusY = d.focusY
                 liveFocusX = focusX; liveFocusY = focusY
                 return true
@@ -2190,17 +2250,15 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
                 liveScale *= d.scaleFactor
                 liveFocusX = d.focusX; liveFocusY = d.focusY
                 if (pinchFont) return true // font resize repaginates — too costly per frame; apply on end
-                throttledPreview {
-                    // Preview the view the pinch would commit now — focal-anchored and clamped to
-                    // the page — so zooming near an edge never shows space beyond it.
-                    val z = (gestureStartZoom * liveScale).coerceIn(1f, MAX_ZOOM_UI)
-                    val nx = vToNx(focusX); val ny = vToNy(focusY)
-                    val target = transform.withZoom(z)
-                    // Keep the pinched content under the fingers' midpoint as it moves, so the two
-                    // fingers pan while they zoom.
-                    val (px, py) = target.panAnchoring(nx, ny, liveFocusX, liveFocusY)
-                    previewTo(target.withPan(px, py))
-                }
+                // Preview the view the pinch would commit now — focal-anchored and clamped to the
+                // page — so zooming near an edge never shows space beyond it.
+                val z = (gestureStartZoom * liveScale).coerceIn(1f, MAX_ZOOM_UI)
+                val nx = vToNx(focusX); val ny = vToNy(focusY)
+                val target = transform.withZoom(z)
+                // Keep the pinched content under the fingers' midpoint as it moves, so the two
+                // fingers pan while they zoom.
+                val (px, py) = target.panAnchoring(nx, ny, liveFocusX, liveFocusY)
+                requestPinchPreview(target.withPan(px, py))
                 return true
             }
             override fun onScaleEnd(d: android.view.ScaleGestureDetector) {
@@ -2214,6 +2272,7 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
                     if (target != cur) adjust.applyReflowScale(target, announce = true)
                     return
                 }
+                pinchActive = false // a preview still queued must not draw over the commit
                 var newZoom = ZoomPolicy.stepped(gestureStartZoom, liveScale, MAX_ZOOM_UI)
                 // A pinch from fit that lands near the zoom last used snaps to it: that level's tiles
                 // were warmed while the page sat at fit, so it opens from memory instead of a cold render.

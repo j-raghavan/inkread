@@ -105,6 +105,11 @@ object NativeBridge {
      *  cold. False on a colour panel, a reflowed view or error (never throws). Engine-thread only. */
     external fun nativePrefetchPageZoomTiles(handle: Long, zoom: Float, maxTiles: Int): Boolean
 
+    /** Enter or leave a live gesture: while on, a magnified frame never waits on pdfium — missing
+     *  zoom tiles are filled soft from the fit page. Returns whether the last frame was soft, so the
+     *  shell renders once more (crisp) when the gesture settles. Engine thread. */
+    external fun nativeSetInteractive(handle: Long, on: Boolean): Boolean
+
     /** Render the current page straight into [bitmap]'s pixels (ARGB_8888, view-sized), skipping the
      *  direct-buffer copy. False — nothing drawn — if the bitmap can't be used in place; the caller
      *  then uses [nativeRenderPage]. Throws on a render error, like it. Engine-thread only. */

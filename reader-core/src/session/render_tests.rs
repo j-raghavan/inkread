@@ -653,3 +653,84 @@ fn page_warming_is_a_no_op_on_a_colour_panel_or_at_fit_zoom() {
     assert!(!g.prefetch_page_zoom_tiles(f32::NAN, 8).unwrap());
     assert_eq!(doc(d).gray_calls.get() + doc(gd).gray_calls.get(), 0);
 }
+
+/// The soft fill's expected pixel at window `(x, y)`: the half-size fit page, scaled up.
+fn soft_pixel(s: &ReaderSession, x: u32, y: u32) -> u8 {
+    let geo = crate::render::ZoomGeometry::new(ZW, ZH, s.zoom());
+    let off_x = (s.pan_x() * ZW as f32 * (s.zoom() - 1.0)).round() as i64;
+    let off_y = (s.pan_y() * ZH as f32 * (s.zoom() - 1.0)).round() as i64;
+    let (fw, fh) = (i64::from(ZW / 2), i64::from(ZH / 2));
+    let fx = ((off_x + i64::from(x)) * fw / i64::from(geo.content_w)).min(fw - 1);
+    let fy = ((off_y + i64::from(y)) * fh / i64::from(geo.content_h)).min(fh - 1);
+    gz_pixel(0, fx as i32, fy as i32)
+}
+
+#[test]
+fn a_live_gesture_over_cold_tiles_shows_the_fit_page_scaled_up_then_settles_crisp() {
+    let (mut s, d) = gray_session(DeviceCapabilities::controllable_epd());
+    s.set_interactive(true);
+    s.set_zoom(2.0, 0.0, 0.0);
+    let px = render_z(&mut s);
+    // One half-size fit-page render paid for the whole frame — no zoomed pdfium work in the gesture.
+    assert_eq!(doc(d).gray_calls.get(), 1);
+    assert_eq!(doc(d).gray_pixels.get(), ((ZW / 2) * (ZH / 2)) as usize);
+    for (x, y) in [(0u32, 0u32), (123, 456), (1000, 1500), (ZW - 1, ZH - 1)] {
+        let o = ((y * ZW + x) * 4) as usize;
+        assert_eq!(
+            (px[o], px[o + 3]),
+            (soft_pixel(&s, x, y), 255),
+            "soft pixel ({x},{y})"
+        );
+    }
+    // Panning on reuses the fit page: still no further pdfium call.
+    s.set_zoom(2.0, 0.4, 0.6);
+    let px = render_z(&mut s);
+    let o = ((700 * ZW + 900) * 4) as usize;
+    assert_eq!(px[o], soft_pixel(&s, 900, 700));
+    assert_eq!(doc(d).gray_calls.get(), 1);
+    // Leaving the gesture reports the soft frame; the next render is crisp.
+    assert!(s.set_interactive(false), "the last frame was soft");
+    let px = render_z(&mut s);
+    assert_window_matches(&s, &px, 0);
+    assert!(!s.set_interactive(false), "the crisp frame is not soft");
+}
+
+#[test]
+fn a_fit_render_between_does_not_hide_a_soft_zoomed_frame() {
+    let (mut s, _d) = gray_session(DeviceCapabilities::controllable_epd());
+    s.set_interactive(true);
+    s.set_zoom(2.0, 0.5, 0.5);
+    render_z(&mut s);
+    // The shell's zoom-out backdrop: a fit render, then back to the zoomed view.
+    s.set_zoom(1.0, 0.0, 0.0);
+    render_z(&mut s);
+    s.set_zoom(2.0, 0.5, 0.5);
+    assert!(
+        s.set_interactive(false),
+        "the zoomed view on screen is still soft"
+    );
+}
+
+#[test]
+fn a_live_gesture_over_warm_tiles_is_crisp_and_the_fit_page_is_per_page() {
+    let (mut s, d) = gray_session(DeviceCapabilities::controllable_epd());
+    while s.prefetch_page_zoom_tiles(2.0, 16).unwrap() {}
+    let warmed = doc(d).gray_calls.get();
+    s.set_interactive(true);
+    s.set_zoom(2.0, 0.5, 0.5);
+    let px = render_z(&mut s);
+    assert_window_matches(&s, &px, 0);
+    assert_eq!(doc(d).gray_calls.get(), warmed, "warm tiles need no render");
+    assert!(!s.set_interactive(true));
+    // A new zoom level is cold: the soft frame borrows the fit page warmed with the tiles.
+    s.set_zoom(3.0, 0.5, 0.5);
+    render_z(&mut s);
+    s.set_zoom(3.0, 0.2, 0.2);
+    render_z(&mut s);
+    assert_eq!(
+        doc(d).gray_calls.get(),
+        warmed,
+        "the fit page was warmed with the tiles"
+    );
+    assert!(s.set_interactive(false));
+}

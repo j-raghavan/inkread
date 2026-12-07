@@ -351,6 +351,90 @@ impl ZoomTileCache {
         true
     }
 
+    /// Like [`Self::compose`], but never fails on a missing tile: its pixels come from `fit_gray` —
+    /// the same page at zoom 1 (`(pixels, width, height)` gray, any size of the view's aspect) —
+    /// scaled up, nearest neighbour. Soft, but
+    /// instant: a live gesture shows the right content everywhere instead of waiting on pdfium.
+    /// Returns how many of the window's tiles were missing (0 = the frame is fully crisp).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compose_soft(
+        &mut self,
+        geo: &ZoomGeometry,
+        page: u32,
+        zoom_milli: u32,
+        off_x: i32,
+        off_y: i32,
+        buf: &mut PixelBuffer<'_>,
+        lut: &[u8; 256],
+        fit_gray: (&[u8], u32, u32),
+    ) -> usize {
+        let (fit_gray, fw, fh) = fit_gray;
+        let lut = &PixelLut::new(lut);
+        let bw = buf.width() as i32;
+        let bh = buf.height() as i32;
+        let (fw, fh) = (fw as usize, fh as usize);
+        let fit_ok = fit_gray.len() == fw * fh && fw > 0 && fh > 0;
+        let inside = off_x >= 0
+            && off_y >= 0
+            && off_x + bw <= geo.content_w as i32
+            && off_y + bh <= geo.content_h as i32;
+        if !inside {
+            fill_bg(buf.bytes_mut(), lut);
+        }
+        // Content x → fit x, per window column, computed once (fixed point is not worth it here).
+        let sx: Vec<usize> = (0..bw)
+            .map(|c| {
+                let x = (off_x + c).max(0) as u64;
+                ((x * fw as u64) / u64::from(geo.content_w.max(1))).min(fw.max(1) as u64 - 1)
+                    as usize
+            })
+            .collect();
+        let dst = buf.bytes_mut();
+        let mut missing = 0;
+        let mut row = Vec::new();
+        for t in geo.tiles_for_window(off_x, off_y) {
+            let r = geo.tile_rect(t.0, t.1);
+            let x0 = r.x.max(off_x);
+            let y0 = r.y.max(off_y);
+            let x1 = (r.x + r.w as i32).min(off_x + bw);
+            let y1 = (r.y + r.h as i32).min(off_y + bh);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let n = (x1 - x0) as usize;
+            let key = TileKey {
+                page,
+                zoom_milli,
+                tx: t.0,
+                ty: t.1,
+            };
+            if let Some(bytes) = self.inner.get(&key) {
+                for y in y0..y1 {
+                    let s = ((y - r.y) as usize) * (r.w as usize) + (x0 - r.x) as usize;
+                    let d = (((y - off_y) * bw + (x0 - off_x)) as usize) * 4;
+                    expand_row(&bytes[s..s + n], &mut dst[d..d + n * 4], lut);
+                }
+                continue;
+            }
+            missing += 1;
+            let c0 = (x0 - off_x) as usize;
+            for y in y0..y1 {
+                row.clear();
+                if fit_ok {
+                    let fy = ((y.max(0) as u64 * fh as u64) / u64::from(geo.content_h.max(1)))
+                        .min(fh.max(1) as u64 - 1) as usize;
+                    let src = &fit_gray[fy * fw..(fy + 1) * fw];
+                    row.extend(sx[c0..c0 + n].iter().map(|&x| src[x]));
+                } else {
+                    row.resize(n, 255); // no fit page to borrow from: page white
+                }
+                let d = (((y - off_y) * bw + (x0 - off_x)) as usize) * 4;
+                expand_row(&row, &mut dst[d..d + n * 4], lut);
+            }
+        }
+        missing
+    }
+
     /// Cut every tile lying **wholly** inside a freshly rendered gray window (tight `view_w ×
     /// view_h` at `(off_x, off_y)`) into the cache — the tiles a direct render already paid for.
     pub fn harvest(

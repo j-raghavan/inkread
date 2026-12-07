@@ -159,6 +159,9 @@ impl ReaderSession {
             crop_cache: std::cell::RefCell::new(None),
             render_quality: 1,
             gray_panel,
+            interactive: false,
+            last_render_partial: false,
+            fit_gray: None,
         }
     }
 
