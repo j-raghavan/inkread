@@ -94,6 +94,12 @@ object NativeBridge {
      *  cache hit (read-ahead). Best-effort — a failure is swallowed in the core. Engine-thread only. */
     external fun nativePrefetchPage(handle: Long, page: Int)
 
+    /** Warm up to [maxTiles] gray zoom tiles around the magnified view (and the top of the next
+     *  page), so a pan or a zoomed page turn composes from memory instead of re-rendering. Returns
+     *  true while tiles remain cold — call again, one slice at a time, while the engine is idle.
+     *  False at fit, on a colour panel, or on error (best-effort; never throws). Engine-thread only. */
+    external fun nativePrefetchZoomTiles(handle: Long, maxTiles: Int): Boolean
+
     /** Parse an RSS/Atom feed into JSON `{title, items:[{title,url,published,summary}]}` (#66, feed
      *  title #268). Standalone — no document handle; the shell fetches the feed, the core parses
      *  it. Junk input gives a null title and no items. */

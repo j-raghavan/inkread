@@ -364,6 +364,28 @@ pub extern "system" fn Java_dev_jraghavan_inkread_NativeBridge_nativePrefetchPag
 }
 
 // =====================================================================================
+// nativePrefetchZoomTiles(handle, maxTiles) : Boolean — warm up to `maxTiles` gray zoom tiles
+// around the magnified view; true while more remain. Best-effort: an error reads as "nothing
+// more to do" and never throws (it must never disturb reading). Engine-thread only.
+// =====================================================================================
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_jraghavan_inkread_NativeBridge_nativePrefetchZoomTiles<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    max_tiles: jint,
+) -> jboolean {
+    env.with_env(|env| -> jni::errors::Result<jboolean> {
+        let session = unsafe { session_mut(handle) }.map_err(|e| throw(env, &e))?;
+        let more = session
+            .prefetch_zoom_tiles(max_tiles.max(1) as usize)
+            .unwrap_or(false);
+        Ok(more.into())
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+// =====================================================================================
 // nativeOnGesture(handle, code) : ByteArray  — apply the gesture, return the encoded
 // RefreshCommand stream (Fork 2, Amendment 6). Returns an empty array on an unknown code
 // (after throwing), per the resolve default.

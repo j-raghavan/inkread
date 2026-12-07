@@ -178,6 +178,18 @@ impl<K: Eq + std::hash::Hash + Clone> ByteLru<K> {
         );
     }
 
+    /// Whether `key` is held, without marking it used.
+    #[must_use]
+    pub fn contains(&self, key: &K) -> bool {
+        self.map.contains_key(key)
+    }
+
+    /// The byte budget.
+    #[must_use]
+    pub fn capacity_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
     /// Number of cached entries.
     #[must_use]
     pub fn len(&self) -> usize {

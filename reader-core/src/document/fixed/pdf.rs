@@ -356,6 +356,12 @@ fn write_ink_annotations(base: &[u8], page_ink: &[PageInk]) -> CoreResult<Vec<u8
 /// typesetting setters are served by the [`ReflowView`] over the document's reconstructed text
 /// instead of the fixed pdfium page; toggling back restores the fixed-layout path.
 pub struct PdfBackend {
+    /// The most recently used page, kept **loaded** between calls. `pages().get(i)` is a
+    /// `FPDF_LoadPage`, which re-parses the page's content stream every time; a render used to load
+    /// the same page two or three times (aspect, then raster), and every pan of a zoomed view loaded
+    /// it again. Declared **before** `document` so it is dropped (closed) first — a page must not
+    /// outlive its document.
+    page_cache: RefCell<Option<(usize, PdfPage<'static>)>>,
     document: PdfDocument<'static>,
     /// Reflow view over the reconstructed text, `Some` while reflow mode is on. Interior mutability
     /// so the `&self` render/setter paths can build/repaginate it.
@@ -367,6 +373,22 @@ pub struct PdfBackend {
     /// a fresh ~viewport-sized buffer each time). Interior mutability so the `&self` render paths can
     /// grow + reuse it; render is serialized on the engine thread, so a single borrow is never aliased.
     fit_scratch: RefCell<Vec<u8>>,
+    /// What [`Self::fit_scratch`] currently holds, so a pan across an overflowing fit (fit-to-width
+    /// on a tall page) recomposites the already rendered page instead of rasterizing it again.
+    /// `None` = unknown/stale.
+    fit_key: Cell<Option<ScratchKey>>,
+    /// Reused stride-padded buffer for the gray zoom-tile render (pdfium rows are 4-byte aligned).
+    gray_scratch: RefCell<Vec<u8>>,
+}
+
+/// Identifies the pixels a fit/crop render left in the scratch: the page, the target size, and the
+/// crop window (scale bits + offsets; all zero for a whole-page fit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScratchKey {
+    index: usize,
+    tw: i32,
+    th: i32,
+    region: (u32, i32, i32),
 }
 
 impl PdfBackend {
@@ -378,10 +400,13 @@ impl PdfBackend {
             .load_pdf_from_byte_vec(bytes, None)
             .map_err(map_load_error)?;
         Ok(Self {
+            page_cache: RefCell::new(None),
             document,
             reflow: RefCell::new(None),
             last_viewport: Cell::new((0, 0)),
             fit_scratch: RefCell::new(Vec::new()),
+            fit_key: Cell::new(None),
+            gray_scratch: RefCell::new(Vec::new()),
         })
     }
 
@@ -389,26 +414,52 @@ impl PdfBackend {
     /// composite it centered into `buf`. Reuses the scratch across page renders so the common fit/crop
     /// path doesn't allocate (and free) a fresh ~viewport-sized buffer every turn. `render` fully
     /// overwrites the `tw×th` window, so no clear is needed.
+    ///
+    /// `key` names what `render` would produce; when the scratch already holds exactly that (the
+    /// same page at the same size and crop, only the pan differs) the render is skipped.
+    #[allow(clippy::too_many_arguments)]
     fn composite_via_scratch(
         &self,
         buf: &mut PixelBuffer<'_>,
-        tw: i32,
-        th: i32,
+        key: ScratchKey,
         pan_x: f32,
         pan_y: f32,
         render: impl FnOnce(&mut PixelBuffer<'_>) -> CoreResult<()>,
     ) -> CoreResult<()> {
+        let (tw, th) = (key.tw, key.th);
         let need = (tw as usize) * (th as usize) * 4;
         let mut scratch = self.fit_scratch.borrow_mut();
         if scratch.len() < need {
             scratch.resize(need, 0);
         }
-        {
+        if self.fit_key.get() != Some(key) {
+            self.fit_key.set(None); // a failed render must not leave the old key claiming the bytes
             let mut tbuf = PixelBuffer::from_rgba(&mut scratch[..need], tw as u32, th as u32)?;
             render(&mut tbuf)?;
+            self.fit_key.set(Some(key));
         }
         composite_centered(buf, &scratch[..need], tw, th, pan_x, pan_y);
         Ok(())
+    }
+
+    /// Run `f` on page `index`, loading it only if it is not the page already held (see
+    /// [`Self::page_cache`]). `None` for an index pdfium cannot load. `f` must not call back into
+    /// `with_page` (the slot is borrowed for the duration).
+    fn with_page<R>(&self, index: usize, f: impl FnOnce(&PdfPage<'static>) -> R) -> Option<R> {
+        let i = i32::try_from(index).ok()?;
+        let mut slot = self.page_cache.borrow_mut();
+        if !matches!(&*slot, Some((held, _)) if *held == index) {
+            *slot = None; // close the previous page before opening the next
+            let page = self.document.pages().get(i).ok()?;
+            *slot = Some((index, page));
+        }
+        slot.as_ref().map(|(_, page)| f(page))
+    }
+
+    /// Forget the held page and the fit scratch — the document's content changed under them.
+    fn drop_page_state(&self) {
+        *self.page_cache.borrow_mut() = None;
+        self.fit_key.set(None);
     }
 
     /// The number of source (fixed-layout) pages in the document.
@@ -483,13 +534,12 @@ impl PdfBackend {
         make_config: impl FnOnce(i32, i32) -> PdfRenderConfig,
     ) -> CoreResult<()> {
         let available = self.page_count();
-        let page_index = i32::try_from(index)
-            .ok()
-            .filter(|&i| (i as usize) < available)
-            .ok_or(CoreError::PageOutOfRange {
+        if index >= available {
+            return Err(CoreError::PageOutOfRange {
                 requested: index,
                 available,
-            })?;
+            });
+        }
 
         // White-fill before render so there are no alpha gaps (RR4-FR3).
         buf.fill_white();
@@ -501,26 +551,20 @@ impl PdfBackend {
         let h = i32::try_from(height)
             .map_err(|_| CoreError::BufferMismatch(format!("height {height} exceeds i32")))?;
 
-        let page = self
-            .document
-            .pages()
-            .get(page_index)
-            .map_err(|e| CoreError::RenderBackend(format!("get page {index}: {e}")))?;
-
         let config = make_config(w, h);
-
-        // Single-copy: wrap the borrowed buffer as the pdfium bitmap target (Fork 4).
-        // SAFETY: `buf.bytes_mut()` is exactly `width*height*4` bytes (PixelBuffer invariant),
-        // matching the bitmap geometry; the borrow lives only for this call (Amendment 5).
         let lib = bindings()?;
-        let mut bitmap =
-            unsafe { PdfBitmap::from_bytes(w, h, PdfBitmapFormat::BGRA, buf.bytes_mut(), lib) }
-                .map_err(|e| CoreError::RenderBackend(format!("wrap bitmap: {e}")))?;
 
-        page.render_into_bitmap_with_config(&mut bitmap, &config)
-            .map_err(|e| CoreError::RenderBackend(format!("render page {index}: {e}")))?;
-
-        Ok(())
+        self.with_page(index, |page| {
+            // Single-copy: wrap the borrowed buffer as the pdfium bitmap target (Fork 4).
+            // SAFETY: `buf.bytes_mut()` is exactly `width*height*4` bytes (PixelBuffer invariant),
+            // matching the bitmap geometry; the borrow lives only for this call (Amendment 5).
+            let mut bitmap =
+                unsafe { PdfBitmap::from_bytes(w, h, PdfBitmapFormat::BGRA, buf.bytes_mut(), lib) }
+                    .map_err(|e| CoreError::RenderBackend(format!("wrap bitmap: {e}")))?;
+            page.render_into_bitmap_with_config(&mut bitmap, &config)
+                .map_err(|e| CoreError::RenderBackend(format!("render page {index}: {e}")))
+        })
+        .ok_or_else(|| CoreError::RenderBackend(format!("get page {index}: load failed")))?
     }
 
     /// Render a clipped, scaled viewport window of a page for pan/zoom (RR5-FR3). The page is
@@ -625,6 +669,9 @@ impl Document for PdfBackend {
         page_ink: &[PageInk],
         mode: ExportMode,
     ) -> CoreResult<()> {
+        // A flatten export edits page content in place; the held page and the fit render would
+        // then describe the pre-export page. Drop both up front (cheap: one reload on next render).
+        self.drop_page_state();
         // Annotations: serialize the document, then write conformant ink annotations into it via raw
         // pdfium (`/InkList` + `/AP`, see [`write_ink_annotations`] and issue #136). pdfium-render's
         // high-level API can't reach `FPDFAnnot_AddInkStroke`, so we can't do this in-place here.
@@ -723,10 +770,8 @@ impl Document for PdfBackend {
         let bw = i32::try_from(buf.width()).unwrap_or(0);
         let bh = i32::try_from(buf.height()).unwrap_or(0);
         // The page's native aspect (points). Unknown/degenerate → fall back to the stretch render.
-        let aspect = i32::try_from(index)
-            .ok()
-            .and_then(|i| self.document.pages().get(i).ok())
-            .map(|p| {
+        let aspect = self
+            .with_page(index, |p| {
                 let (pw, ph) = (p.width().value, p.height().value);
                 if pw > 0.0 && ph > 0.0 {
                     pw / ph
@@ -741,7 +786,13 @@ impl Document for PdfBackend {
 
         // Render the page aspect-correct into the reused scratch, then composite into the white page.
         let (tw, th) = fit_dims(aspect, bw, bh, mode);
-        self.composite_via_scratch(buf, tw, th, pan_x, pan_y, |tbuf| {
+        let key = ScratchKey {
+            index,
+            tw,
+            th,
+            region: (0, 0, 0),
+        };
+        self.composite_via_scratch(buf, key, pan_x, pan_y, |tbuf| {
             self.render_with_config(index, tbuf, |w, h| {
                 PdfRenderConfig::new()
                     .set_target_size(w, h)
@@ -766,10 +817,7 @@ impl Document for PdfBackend {
         if self.reflow_on() {
             return None;
         }
-        let page = i32::try_from(index)
-            .ok()
-            .and_then(|i| self.document.pages().get(i).ok())?;
-        let (pw, ph) = (page.width().value, page.height().value);
+        let (pw, ph) = self.with_page(index, |p| (p.width().value, p.height().value))?;
         let (bw, bh) = (i32::try_from(vw).ok()?, i32::try_from(vh).ok()?);
         if pw <= 0.0 || ph <= 0.0 || bw <= 0 || bh <= 0 {
             return None;
@@ -806,10 +854,7 @@ impl Document for PdfBackend {
         if self.reflow_on() {
             return None;
         }
-        let page = i32::try_from(index)
-            .ok()
-            .and_then(|i| self.document.pages().get(i).ok())?;
-        let (pw, ph) = (page.width().value, page.height().value);
+        let (pw, ph) = self.with_page(index, |p| (p.width().value, p.height().value))?;
         if pw <= 0.0 || ph <= 0.0 {
             return None;
         }
@@ -872,11 +917,8 @@ impl Document for PdfBackend {
         buf.fill_white();
         let bw = i32::try_from(buf.width()).unwrap_or(0);
         let bh = i32::try_from(buf.height()).unwrap_or(0);
-        let page = i32::try_from(index)
-            .ok()
-            .and_then(|i| self.document.pages().get(i).ok());
-        let (pw, ph) = match &page {
-            Some(p) => (p.width().value, p.height().value),
+        let (pw, ph) = match self.with_page(index, |p| (p.width().value, p.height().value)) {
+            Some(dims) => dims,
             None => return self.render_fit(index, buf, mode, pan_x, pan_y),
         };
         let x0 = crop.x0.clamp(0.0, 1.0);
@@ -893,7 +935,13 @@ impl Document for PdfBackend {
         let s = tw as f32 / crop_w_pt;
         let off_x = (x0 * pw * s).round() as i32;
         let off_y = (y0 * ph * s).round() as i32;
-        self.composite_via_scratch(buf, tw, th, pan_x, pan_y, |tbuf| {
+        let key = ScratchKey {
+            index,
+            tw,
+            th,
+            region: (s.to_bits(), off_x, off_y),
+        };
+        self.composite_via_scratch(buf, key, pan_x, pan_y, |tbuf| {
             self.render_region(index, tbuf, s, off_x, off_y)
         })
     }
@@ -922,10 +970,7 @@ impl Document for PdfBackend {
         // (Uniform scale_page_by_factor made content height ≠ h·z, so the Y offset went blank;
         //  set_target_size + clip renders blank in pdfium 0.9.1 — hence per-axis scale + clip.)
         let (pw, ph) = self
-            .document
-            .pages()
-            .get(index as i32)
-            .map(|p| (p.width().value, p.height().value))
+            .with_page(index, |p| (p.width().value, p.height().value))
             .unwrap_or((0.0, 0.0));
         self.render_with_config(index, buf, move |w, h| {
             let fw = if pw > 0.0 { (w as f32 * z) / pw } else { z };
@@ -968,43 +1013,106 @@ impl Document for PdfBackend {
 
     fn page_links(&self, index: usize) -> Vec<PageLink> {
         // Resolve the page; an out-of-range index yields no links (never panics, RR21-FR3).
-        let page = match i32::try_from(index)
-            .ok()
-            .and_then(|i| self.document.pages().get(i).ok())
-        {
-            Some(p) => p,
-            None => return Vec::new(),
-        };
-        // Page dimensions in points (pdfium origin = bottom-left); used to normalize + flip Y.
-        let pw = page.width().value;
-        let ph = page.height().value;
-        if pw <= 0.0 || ph <= 0.0 {
-            return Vec::new();
+        self.with_page(index, |p| links_of(p)).unwrap_or_default()
+    }
+
+    fn render_zoom_gray(
+        &self,
+        index: usize,
+        view_w: u32,
+        view_h: u32,
+        zoom: f32,
+        rect: crate::render::zoom_tiles::ContentRect,
+        out: &mut [u8],
+    ) -> CoreResult<bool> {
+        // A reflowed view is never magnified (RR25-FR3) — no gray zoom path for it.
+        if self.reflow_on() {
+            return Ok(false);
         }
-        let mut out = Vec::new();
-        for link in page.links().iter() {
-            let target = match link_target(&link) {
-                Some(t) => t,
-                None => continue, // unresolvable / unsupported action → not navigable
-            };
-            let rect = match link.rect() {
-                Ok(r) => r,
-                Err(_) => continue,
-            };
-            // pdfium: bottom-left origin, points → normalized [0,1], top-left origin.
-            let nx0 = (rect.left().value / pw).clamp(0.0, 1.0);
-            let nx1 = (rect.right().value / pw).clamp(0.0, 1.0);
-            let ny_top = ((ph - rect.top().value) / ph).clamp(0.0, 1.0);
-            let ny_bottom = ((ph - rect.bottom().value) / ph).clamp(0.0, 1.0);
-            out.push(PageLink {
-                x0: nx0.min(nx1),
-                y0: ny_top.min(ny_bottom),
-                x1: nx0.max(nx1),
-                y1: ny_top.max(ny_bottom),
-                target,
+        let available = self.page_count();
+        if index >= available {
+            return Err(CoreError::PageOutOfRange {
+                requested: index,
+                available,
             });
         }
-        out
+        let (w, h) = (rect.w as usize, rect.h as usize);
+        if w == 0 || h == 0 || out.len() < w * h {
+            return Err(CoreError::BufferMismatch(format!(
+                "gray zoom rect {}x{} needs {} bytes, got {}",
+                rect.w,
+                rect.h,
+                w * h,
+                out.len()
+            )));
+        }
+        let z = if zoom.is_finite() && zoom > 0.0 {
+            zoom
+        } else {
+            1.0
+        };
+        // pdfium pads 8-bit rows to 4 bytes; render padded, then copy the tight rows out.
+        let stride = (w + 3) & !3;
+        let lib = bindings()?;
+        let mut scratch = self.gray_scratch.borrow_mut();
+        if scratch.len() < stride * h {
+            scratch.resize(stride * h, 0);
+        }
+        let (sw, sh) = (
+            i32::try_from(stride).map_err(|_| CoreError::BufferMismatch("gray stride".into()))?,
+            i32::try_from(h).map_err(|_| CoreError::BufferMismatch("gray height".into()))?,
+        );
+        self.with_page(index, |page| -> CoreResult<()> {
+            // Exactly render_zoom's geometry: the page stretched to (view_w·z)×(view_h·z), the
+            // window's top-left at content pixel (rect.x, rect.y).
+            let (pw, ph) = (page.width().value, page.height().value);
+            let fw = if pw > 0.0 {
+                (view_w as f32 * z) / pw
+            } else {
+                z
+            };
+            let fh = if ph > 0.0 {
+                (view_h as f32 * z) / ph
+            } else {
+                z
+            };
+            let config = PdfRenderConfig::new()
+                .scale_page_width_by_factor(fw)
+                .scale_page_height_by_factor(fh)
+                .translate(
+                    PdfPoints::new(-(rect.x as f32) / fw),
+                    PdfPoints::new(-(rect.y as f32) / fh),
+                )
+                .map_err(|e| CoreError::RenderBackend(format!("gray zoom translate: {e}")))?
+                .clip(0, 0, sw, sh)
+                .set_format(PdfBitmapFormat::Gray)
+                // pdfium-render asks for RGB byte order by default; on an 8-bit bitmap that flag
+                // trips a CHECK inside pdfium's fill path (it aborts the process), so clear it.
+                .set_reverse_byte_order(false);
+            // SAFETY: `scratch[..stride*h]` is exactly the padded 8-bit bitmap pdfium computes for
+            // (sw, sh); the borrow ends with this closure.
+            let mut bitmap = unsafe {
+                PdfBitmap::from_bytes(
+                    sw,
+                    sh,
+                    PdfBitmapFormat::Gray,
+                    &mut scratch[..stride * h],
+                    lib,
+                )
+            }
+            .map_err(|e| CoreError::RenderBackend(format!("wrap gray bitmap: {e}")))?;
+            page.render_into_bitmap_with_config(&mut bitmap, &config)
+                .map_err(|e| CoreError::RenderBackend(format!("gray zoom render {index}: {e}")))
+        })
+        .ok_or_else(|| CoreError::RenderBackend(format!("get page {index}: load failed")))??;
+        for (src, dst) in scratch
+            .chunks_exact(stride)
+            .zip(out.chunks_exact_mut(w))
+            .take(h)
+        {
+            dst.copy_from_slice(&src[..w]);
+        }
+        Ok(true)
     }
 
     fn word_at(&self, page: usize, x: f32, y: f32) -> Option<TextSelection> {
@@ -1154,3 +1262,37 @@ fn bookmark_to_entry(bm: &PdfBookmark<'_>) -> TocEntry {
 #[cfg(test)]
 #[path = "pdf_tests.rs"]
 mod tests;
+
+/// The links on a loaded page, normalized to `[0,1]` top-left (RR11-FR3).
+fn links_of(page: &PdfPage<'_>) -> Vec<PageLink> {
+    // Page dimensions in points (pdfium origin = bottom-left); used to normalize + flip Y.
+    let pw = page.width().value;
+    let ph = page.height().value;
+    if pw <= 0.0 || ph <= 0.0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for link in page.links().iter() {
+        let target = match link_target(&link) {
+            Some(t) => t,
+            None => continue, // unresolvable / unsupported action → not navigable
+        };
+        let rect = match link.rect() {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        // pdfium: bottom-left origin, points → normalized [0,1], top-left origin.
+        let nx0 = (rect.left().value / pw).clamp(0.0, 1.0);
+        let nx1 = (rect.right().value / pw).clamp(0.0, 1.0);
+        let ny_top = ((ph - rect.top().value) / ph).clamp(0.0, 1.0);
+        let ny_bottom = ((ph - rect.bottom().value) / ph).clamp(0.0, 1.0);
+        out.push(PageLink {
+            x0: nx0.min(nx1),
+            y0: ny_top.min(ny_bottom),
+            x1: nx0.max(nx1),
+            y1: ny_top.max(ny_bottom),
+            target,
+        });
+    }
+    out
+}

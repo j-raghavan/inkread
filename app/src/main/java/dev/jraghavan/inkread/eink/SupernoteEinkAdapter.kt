@@ -51,6 +51,10 @@ class SupernoteEinkAdapter : EinkAdapter {
     /** The panel-owning view; its context resolves the system "eink" service. */
     @Volatile private var view: View? = null
 
+    /** `EinkManager.sendOneFullFrame`, resolved once: the reflective lookup otherwise ran on every
+     *  panel refresh — every page turn, zoom and pan. Only touched on the threads that refresh. */
+    @Volatile private var sendOneFullFrameMethod: java.lang.reflect.Method? = null
+
     /** Coalesces bursts of [refreshFull] into one panel frame (see [refreshFull]). */
     private val refreshHandler = Handler(Looper.getMainLooper())
     private val coalescedFrame = Runnable { sendOneFullFrame() }
@@ -146,13 +150,15 @@ class SupernoteEinkAdapter : EinkAdapter {
             return false
         }
         return try {
-            val einkManagerClass = Class.forName("android.os.EinkManager")
             val einkManager = v.context.getSystemService("eink")
                 ?: run {
                     Log.w(TAG, "no 'eink' system service on this device")
                     return false
                 }
-            einkManagerClass.getDeclaredMethod("sendOneFullFrame").invoke(einkManager)
+            val method = sendOneFullFrameMethod
+                ?: Class.forName("android.os.EinkManager").getDeclaredMethod("sendOneFullFrame")
+                    .also { sendOneFullFrameMethod = it }
+            method.invoke(einkManager)
             true
         } catch (e: Exception) {
             Log.e(TAG, "sendOneFullFrame failed: $e")

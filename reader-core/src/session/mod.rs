@@ -150,6 +150,10 @@ pub struct ReaderSession {
     /// Render quality (RR4 — KOReader): `0` = low (sub-sample), `1` = default, `2` = high
     /// (supersample then downscale → smoother e-ink text).
     render_quality: u8,
+    /// Whether the panel shows gray only (e-ink, not a colour screen). Gates the gray zoom-tile path
+    /// ([`Self::prefetch_zoom_tiles`]): rendering a magnified page as gray loses nothing a gray panel
+    /// could show, and costs a quarter of RGBA — but would drop colour on an LCD.
+    gray_panel: bool,
 }
 
 /// Render-quality step → render-scale factor (RR4): low `0.75×`, default `1.0×`, high `1.5×`.

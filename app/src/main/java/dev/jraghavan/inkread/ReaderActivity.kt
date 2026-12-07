@@ -32,6 +32,7 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * The reader Activity (RR1-FR2, RR21) — device-verified on the Supernote family.
@@ -1250,6 +1251,9 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
         // Read-ahead: warm the next page (in the direction of travel) into the core's render cache,
         // off the critical path — the next turn then hits the cache (core≈0), attacking the render's
         // biggest cost. Deduped so chrome repaints of the same page don't re-enqueue.
+        // Zoomed: warm the gray tiles around the view and the top of the next page instead, so the
+        // next pan or zoomed turn composes from memory (one idle slice at a time — see warmZoomTiles).
+        if (!ZoomPolicy.isFit(zoom)) startZoomWarm()
         val ahead = PrefetchPolicy.nextPage(currentPage, lastTurnDir, pageCount, zoom, lastPrefetchedPage)
         if (ahead != null) {
             lastPrefetchedPage = ahead
@@ -1777,16 +1781,54 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
 
     /** Convert an on-screen length (px) to normalized page units at the current zoom. */
     private fun lenToNorm(px: Float) = transform.lenToNorm(px)
-    /** Push the current zoom/pan to the core and re-render (engine thread). */
+    /** Bumped by every [applyZoom]; a queued zoom render that is no longer the latest skips itself. */
+    private val zoomGen = AtomicInteger()
+
+    /** Bumped by every [startZoomWarm]; an older warm-up loop stops at its next slice. */
+    private val warmGen = AtomicInteger()
+
+    /** Push the current zoom/pan to the core and re-render (engine thread).
+     *
+     *  Latest wins: the task reads the live zoom/pan when it runs, so if a newer zoom or pan was
+     *  queued behind it (a burst of +/- taps, a pan right after a pinch) this one would only render
+     *  and flash a frame that is immediately replaced. It skips instead, and the newest task alone
+     *  renders — one pdfium render and one panel refresh per burst rather than one per input. */
     private fun applyZoom() {
         // Any zoom/pan change (pinch, +/- buttons, double-tap, pan) cancels a deferred centre menu so
         // it can't pop the bar open after a zoom (#54). UI-thread; safe before the engine post.
         mainHandler.removeCallbacks(pendingCentreMenu)
+        val gen = zoomGen.incrementAndGet()
         engine.execute {
+            if (gen != zoomGen.get()) return@execute // superseded by a newer zoom/pan
             if (docHandle != 0L) {
                 try { NativeBridge.nativeSetZoom(docHandle, zoom, panX, panY) } catch (e: RuntimeException) {}
             }
-            repaintPanel()
+            // Zoom and pan never change the page, so its links (fetched on the turn) still hold.
+            renderAndBlit(deferLinks = true)
+            refreshPanel()
+        }
+    }
+
+    /** Start (or restart) warming the zoom tiles for the current view. Engine or UI thread. */
+    private fun startZoomWarm() = warmZoomTiles(warmGen.incrementAndGet())
+
+    /**
+     * Warm zoom tiles one small slice per engine task, re-queuing itself at the back of the queue.
+     * Anything the reader does meanwhile (a pan, a turn, a stroke) is queued ahead of the next slice,
+     * so it waits for at most one slice, never for the whole warm-up. Stops when the core reports
+     * nothing left, when zoom returns to fit, or when a newer warm-up supersedes it.
+     */
+    private fun warmZoomTiles(gen: Int) {
+        engine.execute {
+            if (gen != warmGen.get() || ZoomPolicy.isFit(zoom)) return@execute
+            val h = docHandle
+            if (h == 0L) return@execute
+            val more = try {
+                NativeBridge.nativePrefetchZoomTiles(h, ZOOM_WARM_TILES_PER_SLICE)
+            } catch (e: RuntimeException) {
+                false
+            }
+            if (more) warmZoomTiles(gen)
         }
     }
 
@@ -2105,6 +2147,8 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
         const val PREVIEW_MS = 50L // min interval between live zoom/pan preview blits (e-ink cadence).
         const val ZOOM_STEP = 1.4f // +/- button zoom multiplier.
         const val DOUBLE_TAP_ZOOM = 2.0f // zoom level a double-tap jumps to from fit (#54).
+        /** Zoom tiles rendered per idle engine slice — small, so input never waits long behind one. */
+        const val ZOOM_WARM_TILES_PER_SLICE = 2
         const val DOUBLE_TAP_MS = 280L // max gap between the two taps of a double-tap (#54).
         const val DOUBLE_TAP_SLOP_PX = 60f // max distance between the two taps to count as a double-tap.
         const val SELECTION_HANDLE_PX = 8f // half-size of the square corner handles on the selection box.
