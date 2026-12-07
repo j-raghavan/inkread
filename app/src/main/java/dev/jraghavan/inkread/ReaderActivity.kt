@@ -365,6 +365,13 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
     private var dragBase: ViewTransform? = null
     /** A live pan frame is on the engine; a newer finger position waits for it (see [livePan]). */
     private val livePanBusy = AtomicBoolean(false)
+    /** How long the last [blit] waited for a surface buffer — the panel's back-pressure signal. */
+    @Volatile private var lastLockWaitMs = 0L
+    /** Earliest start of the next live pan frame, and whether a timed start is already queued. */
+    @Volatile private var nextLiveFrameAt = 0L
+    private var livePanTimed = false
+    /** Paces live pan / pinch frames to the rate the panel consumes them (see [FramePacer]). */
+    private val framePacer = FramePacer()
     /** The last zoom the reader committed above fit (0 = not zoomed yet): what fit pre-warms. */
     @Volatile private var lastUsedZoom = 0f
     /** Cleared for good the first time the platform refuses an in-place bitmap render. */
@@ -1321,12 +1328,14 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
     /** Lock the surface, run [draw], and post — null-safe across surface destroy (any thread). */
     private inline fun blit(draw: (Canvas) -> Unit) {
         val holder = surfaceView.holder
+        val tLock = SystemClock.elapsedRealtime()
         val canvas: Canvas =
             try {
                 holder.lockCanvas() ?: return
             } catch (_: IllegalStateException) {
                 return // surface went away mid-blit
             }
+        lastLockWaitMs = SystemClock.elapsedRealtime() - tLock
         try {
             draw(canvas)
         } finally {
@@ -1891,21 +1900,44 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
      * (~30 ms core) and is posted without a flash; UP commits the final pan via [applyZoom].
      */
     private fun livePan() {
+        // Not before the panel is due to want a frame (see [FramePacer]): a finger event that comes
+        // sooner only marks the view dirty, and one timed frame picks up the newest position.
+        val now = SystemClock.elapsedRealtime()
+        if (now < nextLiveFrameAt) {
+            livePanDirty = true
+            if (!livePanTimed) {
+                livePanTimed = true
+                mainHandler.postDelayed({
+                    livePanTimed = false
+                    if (dragBase != null && livePanDirty) livePan()
+                }, nextLiveFrameAt - now)
+            }
+            return
+        }
         if (!livePanBusy.compareAndSet(false, true)) { livePanDirty = true; return }
         livePanDirty = false
         val z = zoom; val px = panX; val py = panY
         val gen = zoomGen.incrementAndGet()
+        val start = now
+        nextLiveFrameAt = now + framePacer.intervalMs
         engine.execute {
             try {
                 if (gen == zoomGen.get() && docHandle != 0L) {
                     try { NativeBridge.nativeSetZoom(docHandle, z, px, py) } catch (e: RuntimeException) {}
                     renderAndBlit(deferLinks = true)
                     adapter.pushFrame()
+                    framePacer.onFrame(lastLockWaitMs)
                 }
             } finally {
                 livePanBusy.set(false)
             }
-            if (livePanDirty) mainHandler.post { if (dragBase != null) livePan() }
+            // The next frame waits until the panel is due to want one (see [FramePacer]); it then
+            // reads the finger's position at that moment, not the one when this frame was started.
+            nextLiveFrameAt = start + framePacer.intervalMs
+            if (livePanDirty) {
+                val wait = framePacer.delayAfter(SystemClock.elapsedRealtime() - start)
+                mainHandler.postDelayed({ if (dragBase != null && livePanDirty) livePan() }, wait)
+            }
         }
     }
 
@@ -2061,7 +2093,11 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
     /** Throttle live previews so e-ink isn't asked to refresh faster than it can. */
     private inline fun throttledPreview(block: () -> Unit) {
         val now = SystemClock.uptimeMillis()
-        if (now - lastPreviewMs >= PREVIEW_MS) { lastPreviewMs = now; block() }
+        if (now - lastPreviewMs >= framePacer.intervalMs) {
+            lastPreviewMs = now
+            block()
+            framePacer.onFrame(lastLockWaitMs)
+        }
     }
 
     /** Live-preview [target] by moving the bitmap on screen (see [ViewTransform.previewTo]). */
@@ -2363,7 +2399,6 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
         // Public, Partner-synced folder the annotated PDF export is written to (Android external
         // storage root + this) so it reaches the desktop. "Document" is in the Supernote sync set.
         const val MAX_ZOOM_UI = 5f // matches the core's MAX_ZOOM clamp (RR5-FR3).
-        const val PREVIEW_MS = 50L // min interval between live zoom/pan preview blits (e-ink cadence).
         const val ZOOM_STEP = 1.4f // +/- button zoom multiplier.
         const val DOUBLE_TAP_ZOOM = 2.0f // zoom level a double-tap jumps to from fit (#54).
         const val FIT_ZOOM_WARM_DELAY_MS = 800L // dwell on a fit page before pre-warming its zoom tiles.
