@@ -260,7 +260,7 @@ impl ReaderSession {
         let window_px = u64::from(vw) * u64::from(vh);
         if missing_px * 4 <= window_px * 3 {
             for t in missing {
-                if !self.render_zoom_tile(self.page, &geo, t)? {
+                if !self.render_zoom_tile(self.page, &geo, self.zoom, t)? {
                     return Ok(false);
                 }
             }
@@ -299,6 +299,7 @@ impl ReaderSession {
         &mut self,
         page: usize,
         geo: &crate::render::ZoomGeometry,
+        zoom: f32,
         (tx, ty): (u32, u32),
     ) -> CoreResult<bool> {
         use crate::render::zoom_tiles::{zoom_milli, TileKey};
@@ -308,7 +309,7 @@ impl ReaderSession {
             page,
             self.viewport.width,
             self.viewport.height,
-            self.zoom,
+            zoom,
             r,
             &mut gray,
         )? {
@@ -317,7 +318,7 @@ impl ReaderSession {
         self.caches.zoom_tiles().insert(
             TileKey {
                 page: page as u32,
-                zoom_milli: zoom_milli(self.zoom),
+                zoom_milli: zoom_milli(zoom),
                 tx,
                 ty,
             },
@@ -335,13 +336,12 @@ impl ReaderSession {
     /// page, same column, top). It is capped below the tile budget so warming never evicts the
     /// tiles on screen. A no-op (`Ok(false)`) at fit, on a colour panel, or for a reflowed view.
     pub fn prefetch_zoom_tiles(&mut self, max_tiles: usize) -> CoreResult<bool> {
-        use crate::render::zoom_tiles::{zoom_milli, ContentRect, TileKey, ZoomGeometry};
+        use crate::render::zoom_tiles::{ContentRect, ZoomGeometry};
         if !self.gray_panel || self.zoom <= 1.0 + 1e-3 || !self.document.is_magnifiable() {
             return Ok(false);
         }
         let (vw, vh) = (self.viewport.width, self.viewport.height);
         let geo = ZoomGeometry::new(vw, vh, self.zoom);
-        let zm = zoom_milli(self.zoom);
         let (off_x, off_y) = self.zoom_offset();
 
         let around = ContentRect {
@@ -369,6 +369,55 @@ impl ReaderSession {
             );
         }
 
+        self.warm_tiles(&geo, self.zoom, plan, max_tiles)
+    }
+
+    /// Warm the **whole current page** at `zoom` while the reader is still at fit, centre-out, so a
+    /// later zoom to that level composes from memory instead of paying the cold pdfium render.
+    /// Returns `true` while more tiles remain (the shell calls again while idle). Stops at ¾ of the
+    /// tile budget, so it never evicts more than a page's worth of what is already warm.
+    pub fn prefetch_page_zoom_tiles(&mut self, zoom: f32, max_tiles: usize) -> CoreResult<bool> {
+        use crate::render::zoom_tiles::{ContentRect, ZoomGeometry};
+        let zoom = if zoom.is_finite() {
+            zoom.clamp(1.0, super::MAX_ZOOM)
+        } else {
+            1.0
+        };
+        if !self.gray_panel || zoom <= 1.0 + 1e-3 || !self.document.is_magnifiable() {
+            return Ok(false);
+        }
+        let (vw, vh) = (self.viewport.width, self.viewport.height);
+        let geo = ZoomGeometry::new(vw, vh, zoom);
+        let (cx, cy) = ((geo.content_w / 2) as i32, (geo.content_h / 2) as i32);
+        let mut all = geo.tiles_in(ContentRect {
+            x: 0,
+            y: 0,
+            w: geo.content_w,
+            h: geo.content_h,
+        });
+        all.sort_by_key(|&(tx, ty)| {
+            let r = geo.tile_rect(tx, ty);
+            let (dx, dy) = (
+                (r.x + (r.w / 2) as i32 - cx).abs(),
+                (r.y + (r.h / 2) as i32 - cy).abs(),
+            );
+            dx.max(dy)
+        });
+        let plan = all.into_iter().map(|t| (self.page, t)).collect();
+        self.warm_tiles(&geo, zoom, plan, max_tiles)
+    }
+
+    /// Render up to `max_tiles` of `plan` that are not cached yet, in order; `true` while more
+    /// remain. The plan is cut at ¾ of the tile budget: the rest would evict what is being read.
+    fn warm_tiles(
+        &mut self,
+        geo: &crate::render::ZoomGeometry,
+        zoom: f32,
+        plan: Vec<(usize, (u32, u32))>,
+        max_tiles: usize,
+    ) -> CoreResult<bool> {
+        use crate::render::zoom_tiles::{zoom_milli, TileKey};
+        let zm = zoom_milli(zoom);
         let cap = self.caches.zoom_tiles().capacity_bytes() * 3 / 4;
         let mut planned = 0usize;
         let mut rendered = 0usize;
@@ -390,7 +439,7 @@ impl ReaderSession {
             if rendered == max_tiles {
                 return Ok(true); // more to do — the shell calls again while idle
             }
-            if !self.render_zoom_tile(page, &geo, t)? {
+            if !self.render_zoom_tile(page, geo, zoom, t)? {
                 return Ok(false);
             }
             rendered += 1;

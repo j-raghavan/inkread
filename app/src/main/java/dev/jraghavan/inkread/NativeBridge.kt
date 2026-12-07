@@ -100,6 +100,16 @@ object NativeBridge {
      *  False at fit, on a colour panel, or on error (best-effort; never throws). Engine-thread only. */
     external fun nativePrefetchZoomTiles(handle: Long, maxTiles: Int): Boolean
 
+    /** Warm up to [maxTiles] gray tiles of the WHOLE current page at [zoom] while the reader is at
+     *  fit, centre-out, so the next zoom to that level composes from memory. True while tiles remain
+     *  cold. False on a colour panel, a reflowed view or error (never throws). Engine-thread only. */
+    external fun nativePrefetchPageZoomTiles(handle: Long, zoom: Float, maxTiles: Int): Boolean
+
+    /** Render the current page straight into [bitmap]'s pixels (ARGB_8888, view-sized), skipping the
+     *  direct-buffer copy. False — nothing drawn — if the bitmap can't be used in place; the caller
+     *  then uses [nativeRenderPage]. Throws on a render error, like it. Engine-thread only. */
+    external fun nativeRenderPageToBitmap(handle: Long, bitmap: android.graphics.Bitmap): Boolean
+
     /** Parse an RSS/Atom feed into JSON `{title, items:[{title,url,published,summary}]}` (#66, feed
      *  title #268). Standalone — no document handle; the shell fetches the feed, the core parses
      *  it. Junk input gives a null title and no items. */

@@ -622,3 +622,34 @@ fn prefetch_is_idle_at_fit() {
     assert!(!s.prefetch_zoom_tiles(8).unwrap());
     assert_eq!(doc(d).gray_calls.get(), 0);
 }
+
+#[test]
+fn a_page_warmed_at_fit_zooms_in_anywhere_without_rendering() {
+    let (mut s, d) = gray_session(DeviceCapabilities::controllable_epd());
+    let mut rounds = 0;
+    while s.prefetch_page_zoom_tiles(2.0, 4).unwrap() {
+        rounds += 1;
+        assert!(rounds < 1000, "prefetch must terminate");
+    }
+    assert_eq!(s.zoom(), 1.0, "warming does not move the reader");
+    let warmed = doc(d).gray_calls.get();
+    assert!(warmed > 0, "the page was warmed");
+    for (px_, py_) in [(0.0, 0.0), (1.0, 1.0), (0.3, 0.8), (0.5, 0.5)] {
+        s.set_zoom(2.0, px_, py_);
+        let px = render_z(&mut s);
+        assert_window_matches(&s, &px, 0);
+    }
+    assert_eq!(doc(d).gray_calls.get(), warmed, "every zoom was a tile hit");
+}
+
+#[test]
+fn page_warming_is_a_no_op_on_a_colour_panel_or_at_fit_zoom() {
+    let mut caps = DeviceCapabilities::controllable_epd();
+    caps.color_screen = true;
+    let (mut s, d) = gray_session(caps);
+    assert!(!s.prefetch_page_zoom_tiles(2.0, 8).unwrap());
+    let (mut g, gd) = gray_session(DeviceCapabilities::controllable_epd());
+    assert!(!g.prefetch_page_zoom_tiles(1.0, 8).unwrap());
+    assert!(!g.prefetch_page_zoom_tiles(f32::NAN, 8).unwrap());
+    assert_eq!(doc(d).gray_calls.get() + doc(gd).gray_calls.get(), 0);
+}

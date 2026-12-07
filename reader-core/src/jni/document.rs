@@ -380,9 +380,179 @@ pub extern "system" fn Java_dev_jraghavan_inkread_NativeBridge_nativePrefetchZoo
         let more = session
             .prefetch_zoom_tiles(max_tiles.max(1) as usize)
             .unwrap_or(false);
-        Ok(more.into())
+        Ok(more)
     })
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+// =====================================================================================
+// nativePrefetchPageZoomTiles(handle, zoom, maxTiles) : Boolean — warm up to `maxTiles` gray
+// tiles of the WHOLE current page at `zoom` while the reader is at fit, so the next zoom to that
+// level composes from memory; true while more remain. Best-effort, never throws. Engine-thread.
+// =====================================================================================
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_jraghavan_inkread_NativeBridge_nativePrefetchPageZoomTiles<
+    'local,
+>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    zoom: jni::sys::jfloat,
+    max_tiles: jint,
+) -> jboolean {
+    env.with_env(|env| -> jni::errors::Result<jboolean> {
+        let session = unsafe { session_mut(handle) }.map_err(|e| throw(env, &e))?;
+        let more = session
+            .prefetch_page_zoom_tiles(zoom, max_tiles.max(1) as usize)
+            .unwrap_or(false);
+        Ok(more)
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+// =====================================================================================
+// nativeRenderPageToBitmap(handle, bitmap) : Boolean — render the current page straight into
+// an ARGB_8888 android.graphics.Bitmap's pixels (locked for the call), skipping the shell's
+// buffer→bitmap copy. Returns false — having drawn nothing — when the bitmap cannot be used
+// directly (not RGBA_8888, a padded stride, wrong size, or not on Android): the shell then falls
+// back to nativeRenderPage + copyPixelsFromBuffer. A render error throws, as nativeRenderPage does.
+// =====================================================================================
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_jraghavan_inkread_NativeBridge_nativeRenderPageToBitmap<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    bitmap: jni::objects::JObject<'local>,
+) -> jboolean {
+    env.with_env(|env| -> jni::errors::Result<jboolean> {
+        let session = unsafe { session_mut(handle) }.map_err(|e| throw(env, &e))?;
+        let (w, h) = session_dims(session);
+        let raw_env = env.get_raw();
+        let Some(locked) =
+            (unsafe { bitmap_px::LockedPixels::lock(raw_env, bitmap.as_raw(), w, h) })
+        else {
+            return Ok(false);
+        };
+        // SAFETY: the pixels stay locked (and so in place) until `locked` drops at the end of this
+        // block; they are exactly `w*h*4` tightly packed bytes (checked in `lock`).
+        let slice = unsafe { std::slice::from_raw_parts_mut(locked.addr, (w * h * 4) as usize) };
+        let mut pb = PixelBuffer::from_rgba(slice, w, h).map_err(|e| throw(env, &e))?;
+        session
+            .render_current(&mut pb)
+            .map_err(|e| throw(env, &e))?;
+        drop(locked);
+        Ok(true)
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+/// `AndroidBitmap_*` (libjnigraphics) — locking an `android.graphics.Bitmap`'s pixels in place.
+mod bitmap_px {
+    #[cfg(target_os = "android")]
+    use std::ffi::c_void;
+
+    /// A bitmap's pixels, locked until drop.
+    pub struct LockedPixels {
+        pub addr: *mut u8,
+        #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+        env: *mut jni::sys::JNIEnv,
+        #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+        bitmap: jni::sys::jobject,
+    }
+
+    #[cfg(target_os = "android")]
+    #[repr(C)]
+    struct AndroidBitmapInfo {
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: i32,
+        flags: u32,
+    }
+
+    #[cfg(target_os = "android")]
+    const ANDROID_BITMAP_FORMAT_RGBA_8888: i32 = 1;
+
+    #[cfg(target_os = "android")]
+    #[link(name = "jnigraphics")]
+    unsafe extern "C" {
+        fn AndroidBitmap_getInfo(
+            env: *mut jni::sys::JNIEnv,
+            bitmap: jni::sys::jobject,
+            info: *mut AndroidBitmapInfo,
+        ) -> i32;
+        fn AndroidBitmap_lockPixels(
+            env: *mut jni::sys::JNIEnv,
+            bitmap: jni::sys::jobject,
+            addr: *mut *mut c_void,
+        ) -> i32;
+        fn AndroidBitmap_unlockPixels(env: *mut jni::sys::JNIEnv, bitmap: jni::sys::jobject)
+            -> i32;
+    }
+
+    impl LockedPixels {
+        /// Lock `bitmap` if it is a tightly packed `w × h` RGBA_8888 bitmap; `None` otherwise.
+        ///
+        /// # Safety
+        /// `env` and `bitmap` must be valid for the current JNI call, and the result must be dropped
+        /// before that call returns.
+        #[cfg(target_os = "android")]
+        pub unsafe fn lock(
+            env: *mut jni::sys::JNIEnv,
+            bitmap: jni::sys::jobject,
+            w: u32,
+            h: u32,
+        ) -> Option<Self> {
+            let mut info = AndroidBitmapInfo {
+                width: 0,
+                height: 0,
+                stride: 0,
+                format: 0,
+                flags: 0,
+            };
+            if unsafe { AndroidBitmap_getInfo(env, bitmap, &mut info) } != 0
+                || info.format != ANDROID_BITMAP_FORMAT_RGBA_8888
+                || info.width != w
+                || info.height != h
+                || info.stride != w * 4
+            {
+                return None;
+            }
+            let mut addr: *mut c_void = std::ptr::null_mut();
+            if unsafe { AndroidBitmap_lockPixels(env, bitmap, &mut addr) } != 0 || addr.is_null() {
+                return None;
+            }
+            Some(Self {
+                addr: addr.cast(),
+                env,
+                bitmap,
+            })
+        }
+
+        /// Not on Android: there is no bitmap to lock; the shell uses the buffer path.
+        ///
+        /// # Safety
+        /// Trivially safe; `unsafe` only to match the Android signature.
+        #[cfg(not(target_os = "android"))]
+        pub unsafe fn lock(
+            _env: *mut jni::sys::JNIEnv,
+            _bitmap: jni::sys::jobject,
+            _w: u32,
+            _h: u32,
+        ) -> Option<Self> {
+            None
+        }
+    }
+
+    impl Drop for LockedPixels {
+        fn drop(&mut self) {
+            #[cfg(target_os = "android")]
+            // SAFETY: locked in `lock` with the same env/bitmap, inside the same JNI call.
+            unsafe {
+                AndroidBitmap_unlockPixels(self.env, self.bitmap);
+            }
+        }
+    }
 }
 
 // =====================================================================================
