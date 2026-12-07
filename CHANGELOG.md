@@ -44,6 +44,15 @@ number is given in parentheses.
 
 ### Changed
 
+- **Zoomed PDF reading is much faster on grayscale e-ink.** Zoomed views are drawn from cached
+  gray tiles, so panning a zoomed page and turning a page while zoomed no longer re-render the
+  page (a pan frame went from ~400 ms to ~50 ms on a Supernote Manta). A one-finger drag now shows
+  the real page as you move, without blank bands, and stops at the page edge; zooming out with a
+  pinch shows the whole page around the view instead of white margins; two fingers pan while they
+  zoom; and zoom steps no longer flash the panel, with one clean-up refresh once you stop. After
+  you have zoomed once, a page you stay on is prepared at that zoom in the background, so the next
+  pinch or double-tap there opens instantly (a pinch close to that zoom snaps to it, and
+  double-tap returns to it). Page turns at fit are faster too (~85 ms to ~25 ms).
 - EPUB figures scale with the text instead of being drawn at their pixel size. A book draws its
   images for 16px text, so on the panel's much larger type a figure drawn at its pixel size came
   out a fraction of the size its author intended (a 394px diagram filled a fifth of the page width).
