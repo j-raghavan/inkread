@@ -969,7 +969,7 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
                 path, capsBytes, viewW, viewH, DPI, dbPath, bookId,
                 displayPrefs.textScale, displayPrefs.fontId(faces),
                 displayPrefs.lineSpacingMult, displayPrefs.alignment, displayPrefs.columns,
-                displayPrefs.marginPct,
+                displayPrefs.marginPct, totalRamBytes(),
             )
         } catch (e: RuntimeException) {
             Log.e(TAG, "open failed: ${e.message}")
@@ -1097,6 +1097,14 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
      * retries it and strands the reader on "Loading…" again — then tell the reader why and return to
      * where they came from.
      */
+    /** The RAM the device reports, in bytes (0 if it can't be read). The zoom tiles and the fit
+     *  backdrop are native allocations, so the Java heap's memory class doesn't bound them; the
+     *  device's total does. */
+    private fun totalRamBytes(): Long = runCatching {
+        val am = getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager
+        android.app.ActivityManager.MemoryInfo().also { am.getMemoryInfo(it) }.totalMem
+    }.getOrDefault(0L).also { Log.i(TAG, "device RAM: ${it shr 20} MiB (sizes the zoom tiles)") }
+
     private fun onOpenFailed(path: String, coreMessage: String?) {
         if (prefs.getString(KEY_BOOK_PATH, null) == path) {
             prefs.edit().remove(KEY_BOOK_PATH).remove(KEY_BOOK_ID).apply()

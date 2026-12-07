@@ -61,6 +61,9 @@ number is given in parentheses.
   you have zoomed once, a page you stay on is prepared at that zoom in the background, so the next
   pinch or double-tap there opens instantly (a pinch close to that zoom snaps to it, and
   double-tap returns to it). Page turns at fit are faster too (~85 ms to ~25 ms).
+- The memory zoomed reading keeps for its gray tiles is sized to the device's RAM: 1/64 of what the
+  device reports, between 16 MiB and 48 MiB. Devices with 4 GB or more (Manta, Nomad) keep the full
+  48 MiB; a 2 GB device uses about 29 MiB, so zooming leaves it more headroom.
 - EPUB figures scale with the text instead of being drawn at their pixel size. A book draws its
   images for 16px text, so on the panel's much larger type a figure drawn at its pixel size came
   out a fraction of the size its author intended (a 394px diagram filled a fifth of the page width).

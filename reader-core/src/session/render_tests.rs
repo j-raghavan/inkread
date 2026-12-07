@@ -524,6 +524,33 @@ fn a_pan_over_warm_tiles_renders_nothing() {
 }
 
 #[test]
+fn the_smallest_tile_budget_still_warms_and_composes_the_view() {
+    let (mut s, d) = gray_session(DeviceCapabilities::controllable_epd());
+    s.set_device_ram(512 << 20); // below 1 GiB: the floor
+    assert_eq!(
+        s.caches().zoom_tiles().capacity_bytes(),
+        crate::budget::ZOOM_TILE_MIN_BYTES
+    );
+    s.set_zoom(2.5, 0.5, 0.5);
+    render_z(&mut s);
+    warm_all(&mut s);
+    assert!(
+        s.caches().zoom_tiles().bytes() <= crate::budget::ZOOM_TILE_MIN_BYTES,
+        "warming stays inside the budget"
+    );
+    // The view itself survived the warm-up, so showing it again renders nothing.
+    let before = doc(d).gray_calls.get();
+    let px = render_z(&mut s);
+    assert_window_matches(&s, &px, 0);
+    assert_eq!(doc(d).gray_calls.get(), before, "the view is still warm");
+    // A small drag inside the warmed margin is still a tile hit.
+    s.set_zoom(2.5, 0.55, 0.5);
+    let px = render_z(&mut s);
+    assert_window_matches(&s, &px, 0);
+    assert_eq!(doc(d).gray_calls.get(), before, "a short pan is a tile hit");
+}
+
+#[test]
 fn a_zoomed_page_turn_lands_on_warm_tiles() {
     let (mut s, d) = gray_session(DeviceCapabilities::controllable_epd());
     s.set_zoom(2.5, 0.6, 0.7);

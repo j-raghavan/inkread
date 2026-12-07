@@ -43,6 +43,9 @@ object NativeBridge {
      * document has to be paginated to resolve a saved reading position, so applying the typography
      * later would mean paginating the book a second time (#161/#162). Values are clamped by the
      * core, and are ignored by fixed-layout formats.
+     *
+     * [totalRamBytes] is the RAM the device reports (`ActivityManager.MemoryInfo.totalMem`, 0 if
+     * unknown). The core sizes its zoom-tile cache from it: a size, never a device model.
      */
     external fun nativeOpenDocumentWithStore(
         path: String,
@@ -58,6 +61,7 @@ object NativeBridge {
         alignCode: Int,
         columns: Int,
         marginPct: Int,
+        totalRamBytes: Long,
     ): Long
 
     /** Persist the current reading position (RR12-FR3); store-less session = no-op. */

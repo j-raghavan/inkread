@@ -116,6 +116,15 @@ impl Caches {
         &mut self.zoom_tiles
     }
 
+    /// Resize the zoom-tile cache to `bytes` (see [`zoom_tile_bytes_for_ram`]). The held tiles are
+    /// dropped — the shell sets this once, as the session opens, before any is rendered — unless
+    /// the size is unchanged, which keeps them.
+    pub fn set_zoom_tile_budget(&mut self, bytes: usize) {
+        if bytes != self.zoom_tiles.capacity_bytes() {
+            self.zoom_tiles = ZoomTileCache::with_capacity_bytes(bytes);
+        }
+    }
+
     /// Total bytes held across every cache.
     #[must_use]
     pub fn total_bytes(&self) -> usize {
@@ -140,6 +149,31 @@ impl Caches {
     }
 }
 
+/// The zoom-tile budget's floor: enough tiles for a zoomed view and its pan margin, so zoom stays
+/// usable on the smallest device.
+pub const ZOOM_TILE_MIN_BYTES: usize = 16 << 20;
+
+/// The zoom-tile budget's ceiling, and the budget when the device's RAM is unknown.
+pub const ZOOM_TILE_MAX_BYTES: usize = 48 << 20;
+
+/// The zoom-tile budget for a device whose kernel reports `total_ram` bytes (the shell reads
+/// `ActivityManager.MemoryInfo.totalMem`): 1/64 of it, between [`ZOOM_TILE_MIN_BYTES`] and
+/// [`ZOOM_TILE_MAX_BYTES`].
+///
+/// Derived from measured RAM rather than from the device model, so the core gets a size, never an
+/// identity. The reported figure is what the kernel keeps after its own reservations (a 4 GB device
+/// reports ~3.75 GiB), so the ceiling is reached from 3 GiB up: every 4 GB device keeps the full
+/// 48 MiB. A 2 GB device gets about 29 MiB; below ~1 GiB the floor holds. `0` (unknown) gives the
+/// ceiling, the budget every device had before it was derived.
+#[must_use]
+pub fn zoom_tile_bytes_for_ram(total_ram: u64) -> usize {
+    if total_ram == 0 {
+        return ZOOM_TILE_MAX_BYTES;
+    }
+    let share = usize::try_from(total_ram / 64).unwrap_or(usize::MAX);
+    share.clamp(ZOOM_TILE_MIN_BYTES, ZOOM_TILE_MAX_BYTES)
+}
+
 /// Committed cache sizes + the page-pixel cap (RR24-FR1/FR2). Tunable; the defaults are sized
 /// for a tablet-class e-ink panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,7 +183,8 @@ pub struct ResourceBudget {
     /// Byte ceiling for the cover-thumbnail (RR13-FR2) cache.
     pub cover_cache_bytes: usize,
     /// Byte ceiling for the gray zoom-tile cache (pan without a re-render). One byte a pixel: 48 MiB
-    /// holds a whole 1920×2560 page at ~2.5×, or a 1404×1872 page at ~3.5×.
+    /// holds a whole 1920×2560 page at ~2.5×, or a 1404×1872 page at ~3.5×. The shell sizes it to
+    /// the device's RAM as the session opens ([`zoom_tile_bytes_for_ram`]).
     pub zoom_tile_bytes: usize,
     /// Hard cap on a single rendered page's pixel count — the OOM guard (RR24-FR2).
     pub max_page_pixels: u64,
@@ -164,7 +199,7 @@ impl ResourceBudget {
         Self {
             render_cache_bytes: 64 << 20,
             cover_cache_bytes: 8 << 20,
-            zoom_tile_bytes: 48 << 20,
+            zoom_tile_bytes: ZOOM_TILE_MAX_BYTES,
             max_page_pixels: 16_000_000,
         }
     }
@@ -247,6 +282,65 @@ mod tests {
         assert!(c.bytes() <= 8);
         c.clear();
         assert!(c.is_empty());
+    }
+
+    // The zoom-tile budget follows the RAM the device reports, between the floor and the ceiling.
+    #[test]
+    fn the_zoom_tile_budget_follows_the_reported_ram() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        for (ram, want, why) in [
+            (0, ZOOM_TILE_MAX_BYTES, "unknown RAM keeps the full budget"),
+            (512 * MIB, ZOOM_TILE_MIN_BYTES, "below 1 GiB: the floor"),
+            (GIB, ZOOM_TILE_MIN_BYTES, "1 GiB: exactly the floor"),
+            (900 * MIB, ZOOM_TILE_MIN_BYTES, "a 1 GB device as reported"),
+            (
+                1843 * MIB,
+                (1843 * MIB / 64) as usize,
+                "a 2 GB device as reported",
+            ),
+            (2 * GIB, 32 << 20, "2 GiB: two thirds"),
+            (3 * GIB, ZOOM_TILE_MAX_BYTES, "3 GiB: the ceiling"),
+            (
+                3_936_408 * 1024,
+                ZOOM_TILE_MAX_BYTES,
+                "a 4 GB device as reported (~3.75 GiB)",
+            ),
+            (4 * GIB, ZOOM_TILE_MAX_BYTES, "4 GiB"),
+            (8 * GIB, ZOOM_TILE_MAX_BYTES, "8 GiB: still the ceiling"),
+            (u64::MAX, ZOOM_TILE_MAX_BYTES, "absurd input stays bounded"),
+        ] {
+            assert_eq!(zoom_tile_bytes_for_ram(ram), want, "{why}");
+        }
+        let two_gb = zoom_tile_bytes_for_ram(1843 * MIB);
+        assert!(
+            (28 << 20..30 << 20).contains(&two_gb),
+            "a 2 GB device lands near 29 MiB"
+        );
+        assert_eq!(
+            ResourceBudget::default_tablet_epd().zoom_tile_bytes,
+            zoom_tile_bytes_for_ram(0),
+            "the default is what unknown RAM gives"
+        );
+    }
+
+    // Resizing the tile cache takes effect, and a same-size call keeps what is held.
+    #[test]
+    fn the_zoom_tile_cache_resizes_and_keeps_its_tiles_when_unchanged() {
+        use crate::render::zoom_tiles::TileKey;
+        let mut c = Caches::new(&ResourceBudget::default_tablet_epd());
+        let key = TileKey {
+            page: 0,
+            zoom_milli: 2000,
+            tx: 0,
+            ty: 0,
+        };
+        c.zoom_tiles().insert(key, vec![0; 1024]);
+        c.set_zoom_tile_budget(ZOOM_TILE_MAX_BYTES);
+        assert_eq!(c.zoom_tiles().len(), 1, "an unchanged size keeps the tiles");
+        c.set_zoom_tile_budget(ZOOM_TILE_MIN_BYTES);
+        assert_eq!(c.zoom_tiles().capacity_bytes(), ZOOM_TILE_MIN_BYTES);
+        assert!(c.zoom_tiles().is_empty());
     }
 
     // RR24-FR3: the JNI severity code decodes to the matching trim level (unknown → Critical).
