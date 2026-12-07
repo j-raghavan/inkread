@@ -411,6 +411,23 @@ pub extern "system" fn Java_dev_jraghavan_inkread_NativeBridge_nativePrefetchPag
 }
 
 // =====================================================================================
+// nativePrefetchFitGray(handle) : Boolean — warm the soft stand-in a live gesture shows over cold
+// zoom tiles (the current page at fit, gray, half size). Best-effort, never throws. Engine-thread.
+// =====================================================================================
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_jraghavan_inkread_NativeBridge_nativePrefetchFitGray<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jboolean {
+    env.with_env(|env| -> jni::errors::Result<jboolean> {
+        let session = unsafe { session_mut(handle) }.map_err(|e| throw(env, &e))?;
+        Ok(session.prefetch_fit_gray().unwrap_or(false))
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+// =====================================================================================
 // nativeSetInteractive(handle, on) : Boolean — enter/leave a live gesture. While on, a magnified
 // frame never waits on pdfium: missing zoom tiles are filled soft from the fit page. Returns whether
 // the last frame was soft, so the shell re-renders once (crisp) when the gesture settles.

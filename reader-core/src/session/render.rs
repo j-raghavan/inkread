@@ -469,6 +469,17 @@ impl ReaderSession {
         self.warm_tiles(&geo, zoom, plan, max_tiles)
     }
 
+    /// Warm the soft stand-in a live gesture shows over cold zoom tiles (the current page at fit, gray,
+    /// half size) so the first zoom on this page — even the session's first, before any zoom level
+    /// is known to warm — shows at once. One half-size gray render; a no-op once held, on a colour
+    /// panel, or for a view that cannot magnify. Returns whether the stand-in is held.
+    pub fn prefetch_fit_gray(&mut self) -> CoreResult<bool> {
+        if !self.gray_panel || !self.document.is_magnifiable() {
+            return Ok(false);
+        }
+        self.ensure_fit_gray()
+    }
+
     /// Render up to `max_tiles` of `plan` that are not cached yet, in order; `true` while more
     /// remain. The plan is cut at ¾ of the tile budget: the rest would evict what is being read.
     fn warm_tiles(

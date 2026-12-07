@@ -1998,16 +1998,28 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
     }
 
     /**
-     * At fit, once the reader has zoomed in this session: after they have stayed on the page for a
-     * moment, warm the whole page's tiles at the zoom they last used, so the next pinch / double-tap
-     * there composes from memory instead of a cold pdfium render (~0.4 s on a dense page). Same
-     * one-slice-at-a-time loop as [warmZoomTiles]; any render (a turn, a zoom) supersedes it.
+     * At fit, once the reader has stayed on the page for a moment: warm the page's soft stand-in
+     * (the fit page as half-size gray, what a live gesture shows over cold tiles), so even the
+     * session's first zoom shows at once rather than paying that render inside the gesture. Once
+     * the reader has zoomed in this session, then warm the whole page's tiles at the zoom they last
+     * used, so the next pinch / double-tap there composes from memory instead of a cold pdfium render
+     * (~0.4 s on a dense page). Same one-slice-at-a-time loop as [warmZoomTiles]; any render (a turn,
+     * a zoom) supersedes it.
      */
     private fun startFitZoomWarm() {
         val z = lastUsedZoom
-        if (z <= 1f) return
         val gen = warmGen.incrementAndGet()
-        mainHandler.postDelayed({ warmPageZoomTiles(gen, z) }, FIT_ZOOM_WARM_DELAY_MS)
+        mainHandler.postDelayed({ warmFitPage(gen, z) }, FIT_ZOOM_WARM_DELAY_MS)
+    }
+
+    private fun warmFitPage(gen: Int, z: Float) {
+        engine.execute {
+            if (gen != warmGen.get() || !ZoomPolicy.isFit(zoom)) return@execute
+            val h = docHandle
+            if (h == 0L) return@execute
+            val held = try { NativeBridge.nativePrefetchFitGray(h) } catch (e: RuntimeException) { false }
+            if (held && z > 1f) warmPageZoomTiles(gen, z)
+        }
     }
 
     private fun warmPageZoomTiles(gen: Int, z: Float) {

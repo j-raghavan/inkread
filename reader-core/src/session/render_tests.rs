@@ -696,6 +696,28 @@ fn a_live_gesture_over_cold_tiles_shows_the_fit_page_scaled_up_then_settles_cris
 }
 
 #[test]
+fn a_fit_page_warmed_before_any_zoom_makes_the_first_soft_frame_free() {
+    let (mut s, d) = gray_session(DeviceCapabilities::controllable_epd());
+    assert!(s.prefetch_fit_gray().unwrap());
+    assert!(s.prefetch_fit_gray().unwrap(), "held: no second render");
+    assert_eq!(doc(d).gray_calls.get(), 1);
+    s.set_interactive(true);
+    s.set_zoom(2.5, 0.3, 0.7);
+    render_z(&mut s);
+    assert_eq!(
+        doc(d).gray_calls.get(),
+        1,
+        "the first zoom used the warmed fit page"
+    );
+    // A colour panel has no gray zoom path to warm for.
+    let mut caps = DeviceCapabilities::controllable_epd();
+    caps.color_screen = true;
+    let (mut c, cd) = gray_session(caps);
+    assert!(!c.prefetch_fit_gray().unwrap());
+    assert_eq!(doc(cd).gray_calls.get(), 0);
+}
+
+#[test]
 fn a_fit_render_between_does_not_hide_a_soft_zoomed_frame() {
     let (mut s, _d) = gray_session(DeviceCapabilities::controllable_epd());
     s.set_interactive(true);
