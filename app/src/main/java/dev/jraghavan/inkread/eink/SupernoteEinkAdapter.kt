@@ -75,6 +75,10 @@ class SupernoteEinkAdapter : EinkAdapter {
      * accidental double-refreshes cost nothing. Policy-driven page turns go through
      * [execute]/[executeUpdate], not here, so their latency is unchanged.
      */
+    override fun pushFrame() {
+        sendOneFullFrame()
+    }
+
     override fun refreshFull() {
         refreshHandler.removeCallbacks(coalescedFrame)
         refreshHandler.postDelayed(coalescedFrame, COALESCE_WINDOW_MS)
@@ -166,6 +170,53 @@ class SupernoteEinkAdapter : EinkAdapter {
         }
     }
 
+    // ---- interaction mode ----
+    //
+    // `EinkManager.setScreenMode(mode, gc)` sends HWC command 2001 through the system `eink` service,
+    // which any app may reach and which applies it without a permission check (research notes,
+    // docs/research/). Modes: 0 = Clear (normal gray), 1 = Smooth (dithered), 2 = Speed (A2 dither).
+    // The global "eink_screen_mode" system setting holds the user's choice; we return to it, never
+    // to a hard-coded mode. `gc = false` switches without a flashing clear: the caller's full refresh
+    // repaints the settled frame instead.
+
+    @Volatile private var interacting = false
+
+    override fun beginInteraction() {
+        if (interacting) return
+        interacting = true
+        setScreenMode(SCREEN_MODE_SPEED)
+    }
+
+    override fun endInteraction() {
+        if (!interacting) return
+        interacting = false
+        setScreenMode(userScreenMode())
+    }
+
+    /** The user's own screen mode (Settings.System "eink_screen_mode", low nibble; 0 if unset). */
+    private fun userScreenMode(): Int {
+        val v = view ?: return SCREEN_MODE_CLEAR
+        val raw = runCatching {
+            android.provider.Settings.System.getInt(v.context.contentResolver, "eink_screen_mode", 0)
+        }.getOrDefault(0)
+        return raw and 0xF
+    }
+
+    private fun setScreenMode(mode: Int) {
+        val v = view ?: return
+        runCatching {
+            val mgr = v.context.getSystemService("eink") ?: return
+            val m = setScreenModeMethod
+                ?: Class.forName("android.os.EinkManager")
+                    .getDeclaredMethod("setScreenMode", Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
+                    .also { setScreenModeMethod = it }
+            m.invoke(mgr, mode, false)
+            Log.d(TAG, "screen mode -> $mode")
+        }.onFailure { Log.w(TAG, "setScreenMode($mode) failed: $it") }
+    }
+
+    @Volatile private var setScreenModeMethod: java.lang.reflect.Method? = null
+
     override fun setSystemGesturesEnabled(enabled: Boolean) {
         // The Supernote's system gesture service (GMX) otherwise intercepts touch-up events
         // before the app's window sees them, breaking tap detection. Releasing global + stylus
@@ -188,5 +239,8 @@ class SupernoteEinkAdapter : EinkAdapter {
         /** Trailing-edge debounce window for [refreshFull] coalescing — small next to a GC16 full
          *  refresh (hundreds of ms), so a single refresh feels immediate while bursts collapse. */
         const val COALESCE_WINDOW_MS = 32L
+
+        const val SCREEN_MODE_CLEAR = 0
+        const val SCREEN_MODE_SPEED = 2
     }
 }

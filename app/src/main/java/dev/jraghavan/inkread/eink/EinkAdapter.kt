@@ -43,4 +43,23 @@ interface EinkAdapter {
      * Default no-op.
      */
     fun refreshFull() {}
+
+    /**
+     * Push the frame just posted to the panel **now**, without coalescing — for the live frames of
+     * a gesture, where [refreshFull]'s debounce would hold every frame back until the finger stops.
+     * Default no-op.
+     */
+    fun pushFrame() {}
+
+    /**
+     * A continuous gesture (pan, pinch) is starting: switch the panel to its fastest update mode,
+     * if it has one, trading gray depth for speed while the content moves. Idempotent. Default no-op.
+     */
+    fun beginInteraction() {}
+
+    /**
+     * The gesture has settled: restore the panel's normal (quality) mode. The caller follows with a
+     * full refresh to repaint the last frame in full gray. Idempotent. Default no-op.
+     */
+    fun endInteraction() {}
 }

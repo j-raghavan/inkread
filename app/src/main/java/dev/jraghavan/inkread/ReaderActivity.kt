@@ -702,6 +702,7 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onPause() {
         super.onPause()
+        endInteractionNow() // never leave the panel in its fast mode behind us
         // Record the finished reading session (time read + pages advanced) before tearing down.
         if (docHandle != 0L && sessionStartMs > 0L && currentBookId.isNotEmpty()) {
             val minutes = ((SystemClock.elapsedRealtime() - sessionStartMs) / 60_000L).toInt()
@@ -1465,7 +1466,7 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
         if (fingerMoved && zoom > 1f) {
             // Show the real view at the finger's pan (clamped to the page, so it stops at the edge),
             // composed from the cached gray tiles — no blank band where the old bitmap ends, no flash.
-            val base = dragBase ?: transform.also { dragBase = it }
+            val base = dragBase ?: transform.also { dragBase = it; beginInteraction() }
             val (px, py) = base.panAfterDrag(e.x - fingerDownX, e.y - fingerDownY)
             panX = px; panY = py
             livePan()
@@ -1613,6 +1614,7 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
     private var lastPrefetchedPage = -1
 
     private fun queuePageTurn(delta: Int) {
+        endInteractionNow() // the turn is rendered and refreshed in the quality mode
         if (delta != 0) lastTurnDir = if (delta < 0) -1 else 1
         pendingPageDelta += delta
         flushPageTurns()
@@ -1834,6 +1836,7 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
         // it can't pop the bar open after a zoom (#54). UI-thread; safe before the engine post.
         mainHandler.removeCallbacks(pendingCentreMenu)
         if (zoom > 1f) lastUsedZoom = zoom
+        beginInteraction()
         val gen = zoomGen.incrementAndGet()
         engine.execute {
             if (gen != zoomGen.get()) return@execute // superseded by a newer zoom/pan
@@ -1842,13 +1845,42 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
             }
             // Zoom and pan never change the page, so its links (fetched on the turn) still hold.
             renderAndBlit(deferLinks = true)
+            adapter.pushFrame()
         }
-        // No full flash per zoom/pan: the panel already shows our blits while the reader moves
-        // around (the live previews are never refreshed explicitly), so flashing on every commit
-        // only adds a black-white blink to each step. One full refresh once the reader has
-        // settled clears the ghosting the unflashed steps leave behind.
-        mainHandler.removeCallbacks(zoomSettleRefresh)
-        mainHandler.postDelayed(zoomSettleRefresh, ZOOM_SETTLE_MS)
+        // The step is shown in the panel's fast mode; once the reader has settled, the panel returns
+        // to its quality mode and one full refresh repaints the view in full gray and clears ghosting.
+        scheduleInteractionEnd()
+    }
+
+    /**
+     * Zoom / pan interaction mode. A pan, pinch or zoom step switches the panel to its fast mode
+     * ([EinkAdapter.beginInteraction]) and pushes every live frame ([EinkAdapter.pushFrame]); once
+     * nothing has moved for [INTERACTION_SETTLE_MS] the panel returns to its quality mode and one
+     * full refresh repaints the settled view. A new gesture inside the window keeps the fast mode, so
+     * a burst of gestures doesn't flash between them. UI thread.
+     */
+    private fun beginInteraction() {
+        mainHandler.removeCallbacks(interactionSettle)
+        adapter.beginInteraction()
+    }
+
+    private fun scheduleInteractionEnd() {
+        mainHandler.removeCallbacks(interactionSettle)
+        mainHandler.postDelayed(interactionSettle, INTERACTION_SETTLE_MS)
+    }
+
+    /** Leave the fast mode now, without a refresh — before a page turn (which refreshes itself) or
+     *  when the reader leaves. */
+    private fun endInteractionNow() {
+        mainHandler.removeCallbacks(interactionSettle)
+        adapter.endInteraction()
+    }
+
+    private val interactionSettle = Runnable {
+        engine.execute {
+            adapter.endInteraction()
+            refreshPanel()
+        }
     }
 
     /**
@@ -1868,6 +1900,7 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
                 if (gen == zoomGen.get() && docHandle != 0L) {
                     try { NativeBridge.nativeSetZoom(docHandle, z, px, py) } catch (e: RuntimeException) {}
                     renderAndBlit(deferLinks = true)
+                    adapter.pushFrame()
                 }
             } finally {
                 livePanBusy.set(false)
@@ -1885,7 +1918,6 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
     }
 
     /** The single clean-up flash after a run of zoom/pan steps (see [applyZoom]). */
-    private val zoomSettleRefresh = Runnable { engine.execute { refreshPanel() } }
 
     /** Start (or restart) warming the zoom tiles for the current view. Engine or UI thread. */
     private fun startZoomWarm() = warmZoomTiles(warmGen.incrementAndGet())
@@ -2040,7 +2072,11 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
         // page underneath (the fit backdrop, placed where `target` puts the page) so the reader sees
         // the page they are zooming out to rather than blank margins.
         val backdrop = fitBackdrop?.takeIf { k < 1f && fitBackdropPage == currentPage }
-        if (backdrop == null) { previewBitmap(m); return }
+        if (backdrop == null) {
+            previewBitmap(m)
+            adapter.pushFrame()
+            return
+        }
         val bm = android.graphics.Matrix().apply {
             postScale(target.zoom, target.zoom)
             postTranslate(-target.panX * target.overX, -target.panY * target.overY)
@@ -2051,6 +2087,7 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
             c.drawBitmap(backdrop, bm, previewPaint)
             c.drawBitmap(bmp, m, previewPaint)
         }
+        adapter.pushFrame()
     }
 
     /** The current page rendered at fit, kept while zoomed in for the pinch zoom-out preview. */
@@ -2108,6 +2145,7 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
                 // Reflowable views can't magnify (#61, RR25-FR3); instead the pinch resizes the font
                 // (pinch out = larger, in = smaller), like KOReader. Fixed-layout views magnify.
                 pinchFont = !magnifiable
+                if (!pinchFont) beginInteraction()
                 gestureStartZoom = zoom; liveScale = 1f; focusX = d.focusX; focusY = d.focusY
                 liveFocusX = focusX; liveFocusY = focusY
                 return true
@@ -2330,7 +2368,8 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
         const val DOUBLE_TAP_ZOOM = 2.0f // zoom level a double-tap jumps to from fit (#54).
         const val FIT_ZOOM_WARM_DELAY_MS = 800L // dwell on a fit page before pre-warming its zoom tiles.
         /** Idle time after the last zoom/pan step before the one ghost-clearing full refresh. */
-        const val ZOOM_SETTLE_MS = 1500L
+        /** Quiet time after the last zoom/pan step before the panel returns to its quality mode. */
+        const val INTERACTION_SETTLE_MS = 700L
         /** Zoom tiles rendered per idle engine slice — small, so input never waits long behind one. */
         const val ZOOM_WARM_TILES_PER_SLICE = 2
         const val DOUBLE_TAP_MS = 280L // max gap between the two taps of a double-tap (#54).
