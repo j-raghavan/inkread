@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.PixelFormat
 import android.graphics.Path
 import android.graphics.Typeface
 import android.net.Uri
@@ -467,6 +468,9 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
         requestedId = intent.getStringExtra(EXTRA_BOOK_ID)
 
         surfaceView = SurfaceView(this)
+        // SurfaceView defaults to RGB_565, so every blit converted the whole ARGB page bitmap pixel by
+        // pixel (~65 ms a frame on the Manta). A matching 8888 surface makes the blit a plain copy.
+        surfaceView.holder.setFormat(PixelFormat.RGBA_8888)
         surfaceView.holder.addCallback(this)
         // Input model (RR19/RR25): the STYLUS inks (the firmware paints it — the app never
         // navigates on the pen), the FINGER navigates. Two device quirks shape this:
