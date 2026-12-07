@@ -168,32 +168,67 @@ pub fn display_lut(gamma: f32, night: bool) -> [u8; 256] {
     lut
 }
 
-/// Expand `w` gray pixels to RGBA through `lut` (alpha opaque).
-#[inline]
-fn expand_row(src: &[u8], dst: &mut [u8], lut: &[u8; 256]) {
-    for (g, px) in src.iter().zip(dst.chunks_exact_mut(4)) {
-        let v = lut[*g as usize];
-        px[0] = v;
-        px[1] = v;
-        px[2] = v;
-        px[3] = 255;
+/// The display LUT as whole opaque RGBA pixels in native `u32` form (bytes `[v, v, v, 255]` in
+/// memory on any endianness), plus whether it is the identity map.
+struct PixelLut {
+    px: [u32; 256],
+    identity: bool,
+}
+
+impl PixelLut {
+    fn new(lut: &[u8; 256]) -> Self {
+        let mut px = [0u32; 256];
+        for (slot, &v) in px.iter_mut().zip(lut.iter()) {
+            *slot = u32::from_ne_bytes([v, v, v, 255]);
+        }
+        Self {
+            px,
+            identity: lut.iter().enumerate().all(|(i, &v)| v == i as u8),
+        }
     }
 }
 
-/// Fill `n` RGBA pixels with white seen through `lut` (the page background outside the content).
+/// Expand gray pixels to RGBA through `lut`, one 32-bit store per pixel.
+///
+/// This loop runs over every displayed pixel of every zoomed pan, and on the device's A55 cores
+/// the byte-at-a-time version cost ~31ms a 1920×2560 window against ~8ms for a plain fill. Two
+/// things matter: storing whole `u32` pixels, and — for the identity map (no contrast, no night,
+/// the default) — computing the pixel instead of loading it from a table, which lets the compiler
+/// vectorize the widening.
 #[inline]
-fn fill_bg(dst: &mut [u8], lut: &[u8; 256]) {
-    let v = lut[255];
+fn expand_row(src: &[u8], dst: &mut [u8], lut: &PixelLut) {
+    // SAFETY: every bit pattern is a valid `u32`, and `align_to_mut` only hands out the correctly
+    // aligned middle; an unaligned head or tail falls back to the byte path below.
+    let (head, mid, tail) = unsafe { dst.align_to_mut::<u32>() };
+    if head.is_empty() && tail.is_empty() {
+        if lut.identity && cfg!(target_endian = "little") {
+            for (g, d) in src.iter().zip(mid.iter_mut()) {
+                *d = (u32::from(*g) * 0x0001_0101) | 0xFF00_0000;
+            }
+        } else {
+            for (g, d) in src.iter().zip(mid.iter_mut()) {
+                *d = lut.px[*g as usize];
+            }
+        }
+        return;
+    }
+    for (g, px) in src.iter().zip(dst.chunks_exact_mut(4)) {
+        px.copy_from_slice(&lut.px[*g as usize].to_ne_bytes());
+    }
+}
+
+/// Fill RGBA pixels with white seen through `lut` (the page background outside the content).
+#[inline]
+fn fill_bg(dst: &mut [u8], lut: &PixelLut) {
+    let bg = lut.px[255].to_ne_bytes();
     for px in dst.chunks_exact_mut(4) {
-        px[0] = v;
-        px[1] = v;
-        px[2] = v;
-        px[3] = 255;
+        px.copy_from_slice(&bg);
     }
 }
 
 /// Copy a tight gray `src` window (`view_w × view_h`) to the RGBA `buf` through `lut`.
 pub fn expand_window(src: &[u8], buf: &mut PixelBuffer<'_>, lut: &[u8; 256]) {
+    let lut = &PixelLut::new(lut);
     let w = buf.width() as usize;
     for (srow, drow) in src
         .chunks_exact(w)
@@ -280,10 +315,18 @@ impl ZoomTileCache {
         if tiles.iter().any(|&t| !self.inner.contains(&key(t))) {
             return false;
         }
+        let lut = &PixelLut::new(lut);
         let bw = buf.width() as i32;
         let bh = buf.height() as i32;
-        // Background first: whatever no tile covers (outside the content) is page white.
-        fill_bg(buf.bytes_mut(), lut);
+        // Whatever no tile covers (outside the content) is page white. Only a window hanging off
+        // the content's edge has any — the usual window lies wholly inside and skips this pass.
+        let inside = off_x >= 0
+            && off_y >= 0
+            && off_x + bw <= geo.content_w as i32
+            && off_y + bh <= geo.content_h as i32;
+        if !inside {
+            fill_bg(buf.bytes_mut(), lut);
+        }
         let dst = buf.bytes_mut();
         for t in tiles {
             let r = geo.tile_rect(t.0, t.1);

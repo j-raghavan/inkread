@@ -195,4 +195,41 @@ class ViewTransformTest {
         assertEquals(0.1f, p.panX, 0.001f)
         assertEquals(0.2f, p.panY, 0.001f)
     }
+
+    // ---- previewTo: the live preview is the committed view, never past the page ----
+
+    /** Where screen point [s] ends up under the preview move (k, d) — per axis. */
+    private fun moved(s: Float, k: Float, d: Float) = s * k + d
+
+    @Test
+    fun `a pan preview stops at the page edge like the commit does`() {
+        val t = ViewTransform(1000, 2000, zoom = 2f, panX = 0.9f, panY = 0.5f)
+        // Drag far left: the commit clamps panX to 1, i.e. only 0.1 of the overscan (100px) is left.
+        val (px, py) = t.panAfterDrag(-5000f, 0f)
+        val (k, dx, dy) = t.previewTo(t.withPan(px, py))
+        assertEquals(1f, k, 1e-6f)
+        assertEquals(-100f, dx, 1e-3f)
+        assertEquals(0f, dy, 1e-3f)
+    }
+
+    @Test
+    fun `a preview maps every content point to where the target view shows it`() {
+        val t = ViewTransform(1000, 2000, zoom = 2f, panX = 0.3f, panY = 0.6f)
+        val target = ViewTransform(1000, 2000, zoom = 3.5f, panX = 0.2f, panY = 0.9f)
+        val (k, dx, dy) = t.previewTo(target)
+        for ((nx, ny) in listOf(0.1f to 0.2f, 0.5f to 0.5f, 0.9f to 0.7f)) {
+            assertEquals(target.nToVx(nx), moved(t.nToVx(nx), k, dx), 1e-2f)
+            assertEquals(target.nToVy(ny), moved(t.nToVy(ny), k, dy), 1e-2f)
+        }
+    }
+
+    @Test
+    fun `zooming back to fit previews the whole page, origin pinned`() {
+        val t = ViewTransform(1000, 2000, zoom = 2f, panX = 1f, panY = 1f)
+        val (k, dx, dy) = t.previewTo(ViewTransform(1000, 2000))
+        assertEquals(0.5f, k, 1e-6f)
+        // The page's top-left (content 0,0), currently off screen at (-1000, -2000), lands at 0,0.
+        assertEquals(0f, moved(t.nToVx(0f), k, dx), 1e-3f)
+        assertEquals(0f, moved(t.nToVy(0f), k, dy), 1e-3f)
+    }
 }

@@ -1433,7 +1433,10 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
         }
         if (fingerMoved && zoom > 1f) {
             throttledPreview {
-                previewBitmap(android.graphics.Matrix().apply { postTranslate(e.x - fingerDownX, e.y - fingerDownY) })
+                // Preview exactly the pan UP will commit (clamped to the page), so the drag stops at
+                // the edge instead of overshooting and snapping back.
+                val (px, py) = transform.panAfterDrag(e.x - fingerDownX, e.y - fingerDownY)
+                previewTo(transform.withPan(px, py))
             }
         }
     }
@@ -1805,9 +1808,17 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
             }
             // Zoom and pan never change the page, so its links (fetched on the turn) still hold.
             renderAndBlit(deferLinks = true)
-            refreshPanel()
         }
+        // No full flash per zoom/pan: the panel already shows our blits while the reader moves
+        // around (the live previews are never refreshed explicitly), so flashing on every commit
+        // only adds a black-white blink to each step. One full refresh once the reader has
+        // settled clears the ghosting the unflashed steps leave behind.
+        mainHandler.removeCallbacks(zoomSettleRefresh)
+        mainHandler.postDelayed(zoomSettleRefresh, ZOOM_SETTLE_MS)
     }
+
+    /** The single clean-up flash after a run of zoom/pan steps (see [applyZoom]). */
+    private val zoomSettleRefresh = Runnable { engine.execute { refreshPanel() } }
 
     /** Start (or restart) warming the zoom tiles for the current view. Engine or UI thread. */
     private fun startZoomWarm() = warmZoomTiles(warmGen.incrementAndGet())
@@ -1925,6 +1936,12 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
         if (now - lastPreviewMs >= PREVIEW_MS) { lastPreviewMs = now; block() }
     }
 
+    /** Live-preview [target] by moving the bitmap on screen (see [ViewTransform.previewTo]). */
+    private fun previewTo(target: ViewTransform) {
+        val (k, dx, dy) = transform.previewTo(target)
+        previewBitmap(android.graphics.Matrix().apply { postScale(k, k); postTranslate(dx, dy) })
+    }
+
     /** Blit the cached page bitmap transformed by [m] — instant zoom/pan feedback, no re-render. */
     private fun previewBitmap(m: android.graphics.Matrix) {
         val bmp = bitmap ?: return
@@ -1945,9 +1962,14 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
             override fun onScale(d: android.view.ScaleGestureDetector): Boolean {
                 liveScale *= d.scaleFactor
                 if (pinchFont) return true // font resize repaginates — too costly per frame; apply on end
-                val eff = (gestureStartZoom * liveScale).coerceIn(1f, MAX_ZOOM_UI) / gestureStartZoom
                 throttledPreview {
-                    previewBitmap(android.graphics.Matrix().apply { postScale(eff, eff, focusX, focusY) })
+                    // Preview the view the pinch would commit now — focal-anchored and clamped to
+                    // the page — so zooming near an edge never shows space beyond it.
+                    val z = (gestureStartZoom * liveScale).coerceIn(1f, MAX_ZOOM_UI)
+                    val nx = vToNx(focusX); val ny = vToNy(focusY)
+                    val target = transform.withZoom(z)
+                    val (px, py) = target.panAnchoring(nx, ny, focusX, focusY)
+                    previewTo(target.withPan(px, py))
                 }
                 return true
             }
@@ -2147,6 +2169,8 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
         const val PREVIEW_MS = 50L // min interval between live zoom/pan preview blits (e-ink cadence).
         const val ZOOM_STEP = 1.4f // +/- button zoom multiplier.
         const val DOUBLE_TAP_ZOOM = 2.0f // zoom level a double-tap jumps to from fit (#54).
+        /** Idle time after the last zoom/pan step before the one ghost-clearing full refresh. */
+        const val ZOOM_SETTLE_MS = 1500L
         /** Zoom tiles rendered per idle engine slice — small, so input never waits long behind one. */
         const val ZOOM_WARM_TILES_PER_SLICE = 2
         const val DOUBLE_TAP_MS = 280L // max gap between the two taps of a double-tap (#54).

@@ -79,6 +79,23 @@ data class ViewTransform(
         return px to py
     }
 
+    /**
+     * The `(scale, dx, dy)` that turns what is on screen under *this* transform into what [target]
+     * will show — for the live preview, which moves the already rendered bitmap. Computing it from
+     * the target (already clamped by [panAfterDrag] / [panAnchoring]) rather than from the raw
+     * finger travel is what keeps the preview from sliding past the page edge and then snapping
+     * back when the real render lands: the preview and the commit are the same view.
+     *
+     * A screen point `s` shows content pixel `s + offset` at this zoom; at the target it lands at
+     * `(s + offset) · k - targetOffset`, with `k = target.zoom / zoom`.
+     */
+    fun previewTo(target: ViewTransform): Triple<Float, Float, Float> {
+        val k = if (zoom == 0f) 1f else target.zoom / zoom
+        val dx = panX * overX * k - target.panX * target.overX
+        val dy = panY * overY * k - target.panY * target.overY
+        return Triple(k, dx, dy)
+    }
+
     /** The same transform at a new zoom, keeping the pan. */
     fun withZoom(newZoom: Float): ViewTransform = copy(zoom = newZoom)
 
