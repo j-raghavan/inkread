@@ -390,8 +390,13 @@ impl Document for GrayZoomDoc {
             author: None,
         }
     }
-    fn render_page(&self, _index: usize, buf: &mut PixelBuffer<'_>) -> CoreResult<()> {
-        buf.fill_white();
+    fn render_page(&self, index: usize, buf: &mut PixelBuffer<'_>) -> CoreResult<()> {
+        // A colour gradient at fit, so tone and dither passes have something to change.
+        let w = buf.width() as usize;
+        for (i, px) in buf.bytes_mut().chunks_exact_mut(4).enumerate() {
+            let g = gz_pixel(index, (i % w) as i32, (i / w) as i32);
+            px.copy_from_slice(&[g, g.wrapping_add(40), 255 - g, 255]);
+        }
         Ok(())
     }
     fn render_zoom(
@@ -755,4 +760,136 @@ fn a_live_gesture_over_warm_tiles_is_crisp_and_the_fit_page_is_per_page() {
         "the fit page was warmed with the tiles"
     );
     assert!(s.set_interactive(false));
+}
+
+/// The dithered value the panel should get for content pixel `(x, y)` of `page` at the current zoom.
+fn dithered(page: usize, x: i32, y: i32) -> u8 {
+    crate::render::gray::ordered_level(gz_pixel(page, x, y), x as usize, y as usize, 16)
+}
+
+#[test]
+fn dithered_zoom_frames_are_anchored_to_the_page_so_a_pan_does_not_crawl() {
+    let (mut s, _d) = gray_session(DeviceCapabilities::controllable_epd());
+    s.set_dither(true);
+    // Two windows that overlap: cold (window render), then warm (tile compose), then a pan.
+    for (px_, py_) in [(0.3, 0.4), (0.3, 0.4), (0.31, 0.42)] {
+        s.set_zoom(2.0, px_, py_);
+        let px = render_z(&mut s);
+        let off_x = (s.pan_x() * ZW as f32 * (s.zoom() - 1.0)).round() as i32;
+        let off_y = (s.pan_y() * ZH as f32 * (s.zoom() - 1.0)).round() as i32;
+        for (x, y) in [
+            (0u32, 0u32),
+            (1, 0),
+            (2, 3),
+            (123, 456),
+            (511, 512),
+            (ZW - 1, ZH - 1),
+        ] {
+            let o = ((y * ZW + x) * 4) as usize;
+            let want = dithered(0, off_x + x as i32, off_y + y as i32);
+            assert_eq!(
+                (px[o], px[o + 1], px[o + 3]),
+                (want, want, 255),
+                "({x},{y})"
+            );
+        }
+        assert!(
+            px.chunks_exact(4).all(|p| p[0] % 17 == 0),
+            "only panel levels"
+        );
+    }
+}
+
+#[test]
+fn the_soft_fill_and_the_fit_page_are_dithered_too_and_a_colour_panel_never() {
+    let (mut s, _d) = gray_session(DeviceCapabilities::controllable_epd());
+    s.set_dither(true);
+    s.set_interactive(true);
+    s.set_zoom(3.0, 0.5, 0.5);
+    let px = render_z(&mut s);
+    assert!(s.set_interactive(false), "the frame was soft");
+    assert!(
+        px.chunks_exact(4).all(|p| p[0] % 17 == 0),
+        "soft fill on panel levels"
+    );
+    s.set_zoom(1.0, 0.0, 0.0);
+    let px = render_z(&mut s);
+    assert!(
+        px.chunks_exact(4).all(|p| p[0] % 17 == 0),
+        "fit page on panel levels"
+    );
+
+    let mut caps = DeviceCapabilities::controllable_epd();
+    caps.color_screen = true;
+    let (mut c, _cd) = gray_session(caps);
+    c.set_dither(true);
+    c.set_zoom(2.0, 0.3, 0.3);
+    assert!(!c.dither_active());
+}
+
+/// A fit render of the gray session's current page, into a fresh buffer.
+fn render_fit_z(s: &mut ReaderSession) -> Vec<u8> {
+    render_z(s)
+}
+
+#[test]
+fn dithering_comes_after_every_display_setting_and_never_reuses_an_undithered_page() {
+    // Every combination the Adjust sheet and the style presets can set: contrast, night, quality.
+    for contrast in [0u8, 4] {
+        for night in [false, true] {
+            for quality in [0u8, 1, 2] {
+                let (mut s, _d) = gray_session(DeviceCapabilities::controllable_epd());
+                s.set_contrast(contrast);
+                s.set_night(night);
+                s.set_render_quality(quality);
+                let mut plain = render_fit_z(&mut s); // cached undithered
+                s.set_dither(true);
+                let dithered = render_fit_z(&mut s);
+                {
+                    let mut buf = PixelBuffer::from_rgba(&mut plain, ZW, ZH).unwrap();
+                    crate::render::gray::dither_ordered_in_place(&mut buf, 16);
+                }
+                assert!(
+                    dithered == plain,
+                    "contrast {contrast} night {night} quality {quality}: dither must apply last"
+                );
+                // And back: turning it off serves the undithered page, not the dithered one.
+                s.set_dither(false);
+                let again = render_fit_z(&mut s);
+                assert!(again.chunks_exact(4).any(|p| p[0] % 17 != 0));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_view_that_cannot_magnify_is_never_dithered() {
+    // Text is reflowable — like an EPUB or a PDF in reflow — so it is never dithered: its gray is
+    // anti-aliased glyph edges, not gradients.
+    let mut text = String::new();
+    for i in 0..40 {
+        text.push_str(&format!(
+            "Paragraph {i}. The quick brown fox jumps over the lazy dog.\n\n"
+        ));
+    }
+    let mut s = ReaderSession::open_txt(
+        text.into_bytes(),
+        DeviceCapabilities::controllable_epd(),
+        Viewport::new(400, 600, 226),
+    )
+    .unwrap();
+    let draw = |s: &mut ReaderSession| {
+        let mut px = vec![0u8; 400 * 600 * 4];
+        s.render_current(&mut PixelBuffer::from_rgba(&mut px, 400, 600).unwrap())
+            .unwrap();
+        px
+    };
+    let plain = draw(&mut s);
+    s.set_dither(true);
+    assert!(!s.dither_active());
+    assert_eq!(draw(&mut s), plain);
+    assert!(
+        plain.chunks_exact(4).any(|p| p[0] % 17 != 0),
+        "the page has non-level grays"
+    );
 }

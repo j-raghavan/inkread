@@ -265,6 +265,10 @@ object NativeBridge {
     /** Night mode: invert the page (light-on-dark) after contrast (RR4). Re-render after calling. */
     external fun nativeSetNight(handle: Long, on: Boolean)
 
+    /** Ordered-dither fixed-layout pages to the panel's gray levels (gray e-ink only; RR4-FR3), so
+     *  gradients don't band. Re-render after calling. */
+    external fun nativeSetDither(handle: Long, on: Boolean)
+
     /** Update the render viewport after a surface resize / screen rotation (RR21-FR4). Required so
      *  the core renders into the new buffer size (PDF re-renders, EPUB repaginates). Re-render after. */
     external fun nativeSetViewport(handle: Long, width: Int, height: Int, dpi: Int)

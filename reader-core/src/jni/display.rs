@@ -61,6 +61,24 @@ pub extern "system" fn Java_dev_jraghavan_inkread_NativeBridge_nativeSetNight<'l
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
+// nativeSetDither(handle, on) — ordered-dither fixed-layout pages to the panel's gray levels on a
+// gray e-ink panel (RR4-FR3); smooths gradients that would otherwise band. The shell re-renders
+// afterward. Never throws.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_jraghavan_inkread_NativeBridge_nativeSetDither<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    on: jboolean,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let session = unsafe { session_mut(handle) }.map_err(|e| throw(env, &e))?;
+        session.set_dither(on);
+        Ok(())
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
 // nativeSetFit(handle, mode) — page fit mode (0=Page/contain, 1=Width, 2=Height; RR4). Aspect-
 // preserving; the shell re-renders afterward. Never throws (mode decoded leniently).
 #[unsafe(no_mangle)]

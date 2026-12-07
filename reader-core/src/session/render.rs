@@ -87,15 +87,10 @@ impl ReaderSession {
             }
         }
         self.render_fit_pixels(buf)?;
-        // Grayscale + dithering are deliberately NOT applied here. The shell blits this RGBA buffer
-        // to a SurfaceView and the device's EPD controller does the waveform grayscale + dithering
-        // in hardware; pre-quantizing in the core would double-process (fighting the panel) for no
-        // gain. The `render::gray` module (to_grayscale / DitherMode) is retained for host/emulator
-        // rendering + golden tests, and for a future direct-framebuffer path (KOReader-style fb
-        // ioctl) that WOULD bypass the panel's conversion and need to dither itself — that is the only
-        // path where the DitherMode setting becomes live. The cache key fixes DitherMode::None to keep
-        // the key honest about this. (Reflow/EPUB is already grayscale-native via inkread-epub's
-        // GrayCanvas; this note is about the fixed-layout/PDF RGBA path.)
+        // On a gray panel with dithering on, `render_fit_pixels` has already ordered-dithered the
+        // page to the panel's 16 grays: the panel quantizes an 8-bit page without dithering, so
+        // smooth gradients band (seen on a 16-gray panel in its normal mode). The cache key records the
+        // dither mode. Reflow/EPUB is never dithered (text only; `dither_active` excludes it).
         if cacheable {
             self.caches.render().insert(key, buf.bytes().to_vec());
         }
@@ -128,6 +123,9 @@ impl ReaderSession {
         );
         if self.night {
             crate::render::gray::invert_in_place(buf); // light-on-dark (night mode)
+        }
+        if self.dither_active() {
+            crate::render::gray::dither_ordered_in_place(buf, crate::render::GRAY_LEVELS);
         }
         Ok(())
     }
@@ -180,7 +178,11 @@ impl ReaderSession {
             1.0,
             0,
             self.night, // invert flag — night pages cache separately from day
-            crate::render::DitherMode::None,
+            if self.dither_active() {
+                crate::render::DitherMode::Ordered
+            } else {
+                crate::render::DitherMode::None
+            },
             1.0,
         )
         .with_view(
@@ -259,7 +261,7 @@ impl ReaderSession {
     /// the whole tiles it covered.
     fn render_zoom_tiled(&mut self, buf: &mut PixelBuffer<'_>) -> CoreResult<bool> {
         use crate::render::zoom_tiles::{
-            display_lut, expand_window, zoom_milli, ContentRect, TileKey, ZoomGeometry,
+            display_lut, expand_window, zoom_milli, ContentRect, TileKey, Tone, ZoomGeometry,
         };
         let (vw, vh) = (self.viewport.width, self.viewport.height);
         let geo = ZoomGeometry::new(vw, vh, self.zoom);
@@ -270,8 +272,12 @@ impl ReaderSession {
             crate::render::contrast::step_to_gamma(self.contrast),
             self.night,
         );
+        let tone = Tone {
+            lut: &lut,
+            dither: self.dither_active(),
+        };
         let tiles = self.caches.zoom_tiles();
-        if tiles.compose(&geo, page, zm, off_x, off_y, buf, &lut) {
+        if tiles.compose(&geo, page, zm, off_x, off_y, buf, tone) {
             return Ok(true);
         }
         if self.interactive && self.ensure_fit_gray()? {
@@ -286,7 +292,7 @@ impl ReaderSession {
                 off_x,
                 off_y,
                 buf,
-                &lut,
+                tone,
                 (fit, fw, fh),
             );
             self.last_render_partial = missing > 0;
@@ -325,7 +331,7 @@ impl ReaderSession {
             if self
                 .caches
                 .zoom_tiles()
-                .compose(&geo, page, zm, off_x, off_y, buf, &lut)
+                .compose(&geo, page, zm, off_x, off_y, buf, tone)
             {
                 return Ok(true);
             }
@@ -344,7 +350,7 @@ impl ReaderSession {
         {
             return Ok(false);
         }
-        expand_window(&window, buf, &lut);
+        expand_window(&window, buf, tone, off_x, off_y);
         self.caches
             .zoom_tiles()
             .harvest(&geo, page, zm, off_x, off_y, &window);
