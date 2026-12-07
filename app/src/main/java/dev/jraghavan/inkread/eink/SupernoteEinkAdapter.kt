@@ -172,9 +172,9 @@ class SupernoteEinkAdapter : EinkAdapter {
 
     // ---- interaction mode ----
     //
-    // `EinkManager.setScreenMode(mode, gc)` sends HWC command 2001 through the system `eink` service,
-    // which any app may reach and which applies it without a permission check (research notes,
-    // docs/research/). Modes: 0 = Clear (normal gray), 1 = Smooth (dithered), 2 = Speed (A2 dither).
+    // `EinkManager.setScreenMode(mode, gc)` sets the panel's global screen mode through the system
+    // `eink` service — the same call the launcher makes when it switches apps. Modes: 0 = Clear
+    // (normal gray), 1 = Smooth (dithered), 2 = Speed (A2 dither).
     // The global "eink_screen_mode" system setting holds the user's choice; we return to it, never
     // to a hard-coded mode. `gc = false` switches without a flashing clear: the caller's full refresh
     // repaints the settled frame instead.
