@@ -44,6 +44,23 @@ number is given in parentheses.
 
 ### Changed
 
+- **Zooming and panning a PDF on a Supernote now switches the panel to its fast (Speed) mode** while
+  the page moves, so pans and pinches update much more fluidly; once you stop for a moment the panel
+  returns to your normal display mode with one clean refresh. Page turns and reading at rest are
+  unchanged.
+- **Pinching or panning into a part of a zoomed PDF that is not rendered yet no longer stalls.**
+  During the gesture the missing area is filled at once from the whole page, scaled up (briefly
+  soft), and drawn sharp when you stop. The pinch preview is also drawn off the UI thread, so the
+  gesture keeps up with your fingers.
+- **Zoomed PDF reading is much faster on grayscale e-ink.** Zoomed views are drawn from cached
+  gray tiles, so panning a zoomed page and turning a page while zoomed no longer re-render the
+  page (a pan frame went from ~400 ms to ~50 ms on a Supernote Manta). A one-finger drag now shows
+  the real page as you move, without blank bands, and stops at the page edge; zooming out with a
+  pinch shows the whole page around the view instead of white margins; two fingers pan while they
+  zoom; and zoom steps no longer flash the panel, with one clean-up refresh once you stop. After
+  you have zoomed once, a page you stay on is prepared at that zoom in the background, so the next
+  pinch or double-tap there opens instantly (a pinch close to that zoom snaps to it, and
+  double-tap returns to it). Page turns at fit are faster too (~85 ms to ~25 ms).
 - EPUB figures scale with the text instead of being drawn at their pixel size. A book draws its
   images for 16px text, so on the panel's much larger type a figure drawn at its pixel size came
   out a fraction of the size its author intended (a 394px diagram filled a fifth of the page width).

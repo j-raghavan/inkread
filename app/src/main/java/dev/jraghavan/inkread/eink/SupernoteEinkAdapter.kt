@@ -51,6 +51,10 @@ class SupernoteEinkAdapter : EinkAdapter {
     /** The panel-owning view; its context resolves the system "eink" service. */
     @Volatile private var view: View? = null
 
+    /** `EinkManager.sendOneFullFrame`, resolved once: the reflective lookup otherwise ran on every
+     *  panel refresh — every page turn, zoom and pan. Only touched on the threads that refresh. */
+    @Volatile private var sendOneFullFrameMethod: java.lang.reflect.Method? = null
+
     /** Coalesces bursts of [refreshFull] into one panel frame (see [refreshFull]). */
     private val refreshHandler = Handler(Looper.getMainLooper())
     private val coalescedFrame = Runnable { sendOneFullFrame() }
@@ -71,6 +75,10 @@ class SupernoteEinkAdapter : EinkAdapter {
      * accidental double-refreshes cost nothing. Policy-driven page turns go through
      * [execute]/[executeUpdate], not here, so their latency is unchanged.
      */
+    override fun pushFrame() {
+        sendOneFullFrame()
+    }
+
     override fun refreshFull() {
         refreshHandler.removeCallbacks(coalescedFrame)
         refreshHandler.postDelayed(coalescedFrame, COALESCE_WINDOW_MS)
@@ -146,19 +154,68 @@ class SupernoteEinkAdapter : EinkAdapter {
             return false
         }
         return try {
-            val einkManagerClass = Class.forName("android.os.EinkManager")
             val einkManager = v.context.getSystemService("eink")
                 ?: run {
                     Log.w(TAG, "no 'eink' system service on this device")
                     return false
                 }
-            einkManagerClass.getDeclaredMethod("sendOneFullFrame").invoke(einkManager)
+            val method = sendOneFullFrameMethod
+                ?: Class.forName("android.os.EinkManager").getDeclaredMethod("sendOneFullFrame")
+                    .also { sendOneFullFrameMethod = it }
+            method.invoke(einkManager)
             true
         } catch (e: Exception) {
             Log.e(TAG, "sendOneFullFrame failed: $e")
             false
         }
     }
+
+    // ---- interaction mode ----
+    //
+    // `EinkManager.setScreenMode(mode, gc)` sets the panel's global screen mode through the system
+    // `eink` service — the same call the launcher makes when it switches apps. Modes: 0 = Clear
+    // (normal gray), 1 = Smooth (dithered), 2 = Speed (A2 dither).
+    // The global "eink_screen_mode" system setting holds the user's choice; we return to it, never
+    // to a hard-coded mode. `gc = false` switches without a flashing clear: the caller's full refresh
+    // repaints the settled frame instead.
+
+    @Volatile private var interacting = false
+
+    override fun beginInteraction() {
+        if (interacting) return
+        interacting = true
+        setScreenMode(SCREEN_MODE_SPEED)
+    }
+
+    override fun endInteraction() {
+        if (!interacting) return
+        interacting = false
+        setScreenMode(userScreenMode())
+    }
+
+    /** The user's own screen mode (Settings.System "eink_screen_mode", low nibble; 0 if unset). */
+    private fun userScreenMode(): Int {
+        val v = view ?: return SCREEN_MODE_CLEAR
+        val raw = runCatching {
+            android.provider.Settings.System.getInt(v.context.contentResolver, "eink_screen_mode", 0)
+        }.getOrDefault(0)
+        return raw and 0xF
+    }
+
+    private fun setScreenMode(mode: Int) {
+        val v = view ?: return
+        runCatching {
+            val mgr = v.context.getSystemService("eink") ?: return
+            val m = setScreenModeMethod
+                ?: Class.forName("android.os.EinkManager")
+                    .getDeclaredMethod("setScreenMode", Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
+                    .also { setScreenModeMethod = it }
+            m.invoke(mgr, mode, false)
+            Log.d(TAG, "screen mode -> $mode")
+        }.onFailure { Log.w(TAG, "setScreenMode($mode) failed: $it") }
+    }
+
+    @Volatile private var setScreenModeMethod: java.lang.reflect.Method? = null
 
     override fun setSystemGesturesEnabled(enabled: Boolean) {
         // The Supernote's system gesture service (GMX) otherwise intercepts touch-up events
@@ -182,5 +239,8 @@ class SupernoteEinkAdapter : EinkAdapter {
         /** Trailing-edge debounce window for [refreshFull] coalescing — small next to a GC16 full
          *  refresh (hundreds of ms), so a single refresh feels immediate while bursts collapse. */
         const val COALESCE_WINDOW_MS = 32L
+
+        const val SCREEN_MODE_CLEAR = 0
+        const val SCREEN_MODE_SPEED = 2
     }
 }

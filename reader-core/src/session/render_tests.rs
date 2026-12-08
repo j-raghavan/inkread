@@ -347,3 +347,412 @@ fn a_resize_keeps_the_readers_flash_cadence() {
         rec.recorded()
     );
 }
+
+// ============================ gray zoom tiles ============================
+//
+// A magnified page used to be re-rasterized on every pan. On a gray panel it is now held as gray
+// tiles, so these tests pin the three things that make that worth having and safe: a pan over warm
+// tiles renders nothing; the composed pixels are exactly the page's; and nothing that changes the
+// pixels (a resize) can serve a stale tile, while things that don't (contrast, night) keep them.
+
+/// A fixed-layout document whose gray zoom path paints a known function of the content pixel, and
+/// counts how often each render path runs and how many pixels the gray one produced.
+struct GrayZoomDoc {
+    pages: usize,
+    gray_calls: Cell<usize>,
+    gray_pixels: Cell<usize>,
+    rgba_zoom_calls: Cell<usize>,
+}
+
+impl GrayZoomDoc {
+    fn new(pages: usize) -> Self {
+        Self {
+            pages,
+            gray_calls: Cell::new(0),
+            gray_pixels: Cell::new(0),
+            rgba_zoom_calls: Cell::new(0),
+        }
+    }
+}
+
+/// The page's gray value at magnified content pixel `(x, y)`.
+fn gz_pixel(page: usize, x: i32, y: i32) -> u8 {
+    ((x * 7 + y * 13 + page as i32 * 50).rem_euclid(251)) as u8
+}
+
+impl Document for GrayZoomDoc {
+    fn page_count(&self) -> usize {
+        self.pages
+    }
+    fn metadata(&self) -> DocumentMetadata {
+        DocumentMetadata {
+            title: None,
+            author: None,
+        }
+    }
+    fn render_page(&self, _index: usize, buf: &mut PixelBuffer<'_>) -> CoreResult<()> {
+        buf.fill_white();
+        Ok(())
+    }
+    fn render_zoom(
+        &self,
+        _index: usize,
+        buf: &mut PixelBuffer<'_>,
+        _zoom: f32,
+        _ox: i32,
+        _oy: i32,
+    ) -> CoreResult<()> {
+        self.rgba_zoom_calls.set(self.rgba_zoom_calls.get() + 1);
+        buf.fill_white();
+        Ok(())
+    }
+    fn render_zoom_gray(
+        &self,
+        index: usize,
+        view_w: u32,
+        view_h: u32,
+        zoom: f32,
+        rect: crate::render::zoom_tiles::ContentRect,
+        out: &mut [u8],
+    ) -> CoreResult<bool> {
+        self.gray_calls.set(self.gray_calls.get() + 1);
+        self.gray_pixels
+            .set(self.gray_pixels.get() + (rect.w * rect.h) as usize);
+        let geo = crate::render::ZoomGeometry::new(view_w, view_h, zoom);
+        for j in 0..rect.h as i32 {
+            for i in 0..rect.w as i32 {
+                let (x, y) = (rect.x + i, rect.y + j);
+                let inside =
+                    x >= 0 && y >= 0 && x < geo.content_w as i32 && y < geo.content_h as i32;
+                out[(j * rect.w as i32 + i) as usize] =
+                    if inside { gz_pixel(index, x, y) } else { 255 };
+            }
+        }
+        Ok(true)
+    }
+    fn is_magnifiable(&self) -> bool {
+        true
+    }
+}
+
+/// A real 1404×1872 panel: tile-vs-window trade-offs only mean something at a realistic size.
+const ZW: u32 = 1404;
+const ZH: u32 = 1872;
+
+fn gray_session(caps: DeviceCapabilities) -> (ReaderSession, *const GrayZoomDoc) {
+    let doc = Box::new(GrayZoomDoc::new(3));
+    let ptr: *const GrayZoomDoc = &*doc;
+    let s = ReaderSession::with_document(doc, caps, Viewport::new(ZW, ZH, 226));
+    (s, ptr)
+}
+
+/// SAFETY (tests only): the session owns the boxed doc for as long as the session lives, and the
+/// counters are `Cell`s read on this thread.
+fn doc(ptr: *const GrayZoomDoc) -> &'static GrayZoomDoc {
+    unsafe { &*ptr }
+}
+
+fn render_z(s: &mut ReaderSession) -> Vec<u8> {
+    let mut px = vec![0u8; (ZW * ZH * 4) as usize];
+    {
+        let mut buf = PixelBuffer::from_rgba(&mut px, ZW, ZH).unwrap();
+        s.render_current(&mut buf).unwrap();
+    }
+    px
+}
+
+/// Assert the composed window shows the page's own pixels at the session's current pan.
+fn assert_window_matches(s: &ReaderSession, px: &[u8], page: usize) {
+    let off_x = (s.pan_x() * ZW as f32 * (s.zoom() - 1.0)).round() as i32;
+    let off_y = (s.pan_y() * ZH as f32 * (s.zoom() - 1.0)).round() as i32;
+    for (x, y) in [
+        (0, 0),
+        (ZW - 1, 0),
+        (0, ZH - 1),
+        (ZW - 1, ZH - 1),
+        (123, 456),
+        (511, 512),
+        (1000, 1500),
+    ] {
+        let o = ((y * ZW + x) * 4) as usize;
+        let want = gz_pixel(page, off_x + x as i32, off_y + y as i32);
+        assert_eq!(px[o], want, "pixel ({x},{y}) at offset ({off_x},{off_y})");
+        assert_eq!((px[o + 1], px[o + 2], px[o + 3]), (want, want, 255));
+    }
+}
+
+fn warm_all(s: &mut ReaderSession) {
+    let mut rounds = 0;
+    while s.prefetch_zoom_tiles(4).unwrap() {
+        rounds += 1;
+        assert!(rounds < 1000, "prefetch must terminate");
+    }
+}
+
+#[test]
+fn a_cold_zoom_renders_the_window_once_in_gray_and_shows_the_page() {
+    let (mut s, d) = gray_session(DeviceCapabilities::controllable_epd());
+    s.set_zoom(2.0, 0.3, 0.4);
+    let px = render_z(&mut s);
+    assert_eq!(
+        doc(d).gray_calls.get(),
+        1,
+        "one window render, not a tile storm"
+    );
+    assert_eq!(
+        doc(d).rgba_zoom_calls.get(),
+        0,
+        "the RGBA zoom path is not used"
+    );
+    assert_window_matches(&s, &px, 0);
+}
+
+#[test]
+fn a_pan_over_warm_tiles_renders_nothing() {
+    let (mut s, d) = gray_session(DeviceCapabilities::controllable_epd());
+    s.set_zoom(2.0, 0.5, 0.5);
+    render_z(&mut s);
+    warm_all(&mut s);
+    let before = doc(d).gray_calls.get();
+    // Drag around inside the warmed neighbourhood (half a viewport each way).
+    for (px_, py_) in [(0.3, 0.5), (0.7, 0.6), (0.5, 0.2), (0.4, 0.8)] {
+        s.set_zoom(2.0, px_, py_);
+        let px = render_z(&mut s);
+        assert_window_matches(&s, &px, 0);
+    }
+    assert_eq!(doc(d).gray_calls.get(), before, "every pan was a tile hit");
+}
+
+#[test]
+fn a_zoomed_page_turn_lands_on_warm_tiles() {
+    let (mut s, d) = gray_session(DeviceCapabilities::controllable_epd());
+    s.set_zoom(2.5, 0.6, 0.7);
+    render_z(&mut s);
+    warm_all(&mut s);
+    let before = doc(d).gray_calls.get();
+    s.jump_to_page(1); // keeps zoom + column, lands at the top
+    assert_eq!(s.pan_y(), 0.0);
+    let px = render_z(&mut s);
+    assert_window_matches(&s, &px, 1);
+    assert_eq!(
+        doc(d).gray_calls.get(),
+        before,
+        "the next page's top was prefetched"
+    );
+}
+
+#[test]
+fn a_partly_warm_window_renders_only_the_missing_tiles() {
+    let (mut s, d) = gray_session(DeviceCapabilities::controllable_epd());
+    s.set_zoom(3.0, 0.0, 0.0);
+    render_z(&mut s);
+    warm_all(&mut s);
+    // Step just past the warm area to the right (window x 1200..2604; warm up to x 2560): the
+    // tiles are held but for one column.
+    s.set_zoom(3.0, 0.4274, 0.0);
+    let (calls, pixels) = (doc(d).gray_calls.get(), doc(d).gray_pixels.get());
+    let px = render_z(&mut s);
+    assert_window_matches(&s, &px, 0);
+    let new_calls = doc(d).gray_calls.get() - calls;
+    let new_pixels = doc(d).gray_pixels.get() - pixels;
+    assert!(new_calls >= 1, "something was cold");
+    assert!(
+        new_pixels < (ZW * ZH) as usize,
+        "rendered {new_pixels} px — less than a whole window"
+    );
+}
+
+#[test]
+fn contrast_and_night_reuse_the_tiles_but_a_resize_drops_them() {
+    let (mut s, d) = gray_session(DeviceCapabilities::controllable_epd());
+    s.set_zoom(2.0, 0.5, 0.5);
+    let plain = render_z(&mut s);
+    warm_all(&mut s);
+    let calls = doc(d).gray_calls.get();
+
+    s.set_night(true);
+    let night = render_z(&mut s);
+    assert_eq!(
+        doc(d).gray_calls.get(),
+        calls,
+        "night is applied while composing"
+    );
+    assert_eq!(night[0], 255 - plain[0]);
+
+    s.set_night(false);
+    s.set_contrast(4);
+    let dark = render_z(&mut s);
+    assert_eq!(
+        doc(d).gray_calls.get(),
+        calls,
+        "contrast is applied while composing"
+    );
+    assert!(dark
+        .iter()
+        .step_by(4)
+        .zip(plain.iter().step_by(4))
+        .all(|(d, p)| d <= p));
+
+    s.set_viewport(Viewport::new(ZW, ZH + 4, 226));
+    assert!(
+        s.caches().zoom_tiles().is_empty(),
+        "a resize drops every tile"
+    );
+}
+
+#[test]
+fn a_colour_panel_keeps_the_rgba_zoom_path() {
+    let mut caps = DeviceCapabilities::controllable_epd();
+    caps.color_screen = true;
+    let (mut s, d) = gray_session(caps);
+    s.set_zoom(2.0, 0.5, 0.5);
+    render_z(&mut s);
+    assert_eq!(
+        doc(d).gray_calls.get(),
+        0,
+        "no gray render on a colour panel"
+    );
+    assert_eq!(doc(d).rgba_zoom_calls.get(), 1);
+    assert!(!s.prefetch_zoom_tiles(8).unwrap(), "nothing to warm");
+}
+
+#[test]
+fn prefetch_is_idle_at_fit() {
+    let (mut s, d) = gray_session(DeviceCapabilities::controllable_epd());
+    assert!(!s.prefetch_zoom_tiles(8).unwrap());
+    assert_eq!(doc(d).gray_calls.get(), 0);
+}
+
+#[test]
+fn a_page_warmed_at_fit_zooms_in_anywhere_without_rendering() {
+    let (mut s, d) = gray_session(DeviceCapabilities::controllable_epd());
+    let mut rounds = 0;
+    while s.prefetch_page_zoom_tiles(2.0, 4).unwrap() {
+        rounds += 1;
+        assert!(rounds < 1000, "prefetch must terminate");
+    }
+    assert_eq!(s.zoom(), 1.0, "warming does not move the reader");
+    let warmed = doc(d).gray_calls.get();
+    assert!(warmed > 0, "the page was warmed");
+    for (px_, py_) in [(0.0, 0.0), (1.0, 1.0), (0.3, 0.8), (0.5, 0.5)] {
+        s.set_zoom(2.0, px_, py_);
+        let px = render_z(&mut s);
+        assert_window_matches(&s, &px, 0);
+    }
+    assert_eq!(doc(d).gray_calls.get(), warmed, "every zoom was a tile hit");
+}
+
+#[test]
+fn page_warming_is_a_no_op_on_a_colour_panel_or_at_fit_zoom() {
+    let mut caps = DeviceCapabilities::controllable_epd();
+    caps.color_screen = true;
+    let (mut s, d) = gray_session(caps);
+    assert!(!s.prefetch_page_zoom_tiles(2.0, 8).unwrap());
+    let (mut g, gd) = gray_session(DeviceCapabilities::controllable_epd());
+    assert!(!g.prefetch_page_zoom_tiles(1.0, 8).unwrap());
+    assert!(!g.prefetch_page_zoom_tiles(f32::NAN, 8).unwrap());
+    assert_eq!(doc(d).gray_calls.get() + doc(gd).gray_calls.get(), 0);
+}
+
+/// The soft fill's expected pixel at window `(x, y)`: the half-size fit page, scaled up.
+fn soft_pixel(s: &ReaderSession, x: u32, y: u32) -> u8 {
+    let geo = crate::render::ZoomGeometry::new(ZW, ZH, s.zoom());
+    let off_x = (s.pan_x() * ZW as f32 * (s.zoom() - 1.0)).round() as i64;
+    let off_y = (s.pan_y() * ZH as f32 * (s.zoom() - 1.0)).round() as i64;
+    let (fw, fh) = (i64::from(ZW / 2), i64::from(ZH / 2));
+    let fx = ((off_x + i64::from(x)) * fw / i64::from(geo.content_w)).min(fw - 1);
+    let fy = ((off_y + i64::from(y)) * fh / i64::from(geo.content_h)).min(fh - 1);
+    gz_pixel(0, fx as i32, fy as i32)
+}
+
+#[test]
+fn a_live_gesture_over_cold_tiles_shows_the_fit_page_scaled_up_then_settles_crisp() {
+    let (mut s, d) = gray_session(DeviceCapabilities::controllable_epd());
+    s.set_interactive(true);
+    s.set_zoom(2.0, 0.0, 0.0);
+    let px = render_z(&mut s);
+    // One half-size fit-page render paid for the whole frame — no zoomed pdfium work in the gesture.
+    assert_eq!(doc(d).gray_calls.get(), 1);
+    assert_eq!(doc(d).gray_pixels.get(), ((ZW / 2) * (ZH / 2)) as usize);
+    for (x, y) in [(0u32, 0u32), (123, 456), (1000, 1500), (ZW - 1, ZH - 1)] {
+        let o = ((y * ZW + x) * 4) as usize;
+        assert_eq!(
+            (px[o], px[o + 3]),
+            (soft_pixel(&s, x, y), 255),
+            "soft pixel ({x},{y})"
+        );
+    }
+    // Panning on reuses the fit page: still no further pdfium call.
+    s.set_zoom(2.0, 0.4, 0.6);
+    let px = render_z(&mut s);
+    let o = ((700 * ZW + 900) * 4) as usize;
+    assert_eq!(px[o], soft_pixel(&s, 900, 700));
+    assert_eq!(doc(d).gray_calls.get(), 1);
+    // Leaving the gesture reports the soft frame; the next render is crisp.
+    assert!(s.set_interactive(false), "the last frame was soft");
+    let px = render_z(&mut s);
+    assert_window_matches(&s, &px, 0);
+    assert!(!s.set_interactive(false), "the crisp frame is not soft");
+}
+
+#[test]
+fn a_fit_page_warmed_before_any_zoom_makes_the_first_soft_frame_free() {
+    let (mut s, d) = gray_session(DeviceCapabilities::controllable_epd());
+    assert!(s.prefetch_fit_gray().unwrap());
+    assert!(s.prefetch_fit_gray().unwrap(), "held: no second render");
+    assert_eq!(doc(d).gray_calls.get(), 1);
+    s.set_interactive(true);
+    s.set_zoom(2.5, 0.3, 0.7);
+    render_z(&mut s);
+    assert_eq!(
+        doc(d).gray_calls.get(),
+        1,
+        "the first zoom used the warmed fit page"
+    );
+    // A colour panel has no gray zoom path to warm for.
+    let mut caps = DeviceCapabilities::controllable_epd();
+    caps.color_screen = true;
+    let (mut c, cd) = gray_session(caps);
+    assert!(!c.prefetch_fit_gray().unwrap());
+    assert_eq!(doc(cd).gray_calls.get(), 0);
+}
+
+#[test]
+fn a_fit_render_between_does_not_hide_a_soft_zoomed_frame() {
+    let (mut s, _d) = gray_session(DeviceCapabilities::controllable_epd());
+    s.set_interactive(true);
+    s.set_zoom(2.0, 0.5, 0.5);
+    render_z(&mut s);
+    // The shell's zoom-out backdrop: a fit render, then back to the zoomed view.
+    s.set_zoom(1.0, 0.0, 0.0);
+    render_z(&mut s);
+    s.set_zoom(2.0, 0.5, 0.5);
+    assert!(
+        s.set_interactive(false),
+        "the zoomed view on screen is still soft"
+    );
+}
+
+#[test]
+fn a_live_gesture_over_warm_tiles_is_crisp_and_the_fit_page_is_per_page() {
+    let (mut s, d) = gray_session(DeviceCapabilities::controllable_epd());
+    while s.prefetch_page_zoom_tiles(2.0, 16).unwrap() {}
+    let warmed = doc(d).gray_calls.get();
+    s.set_interactive(true);
+    s.set_zoom(2.0, 0.5, 0.5);
+    let px = render_z(&mut s);
+    assert_window_matches(&s, &px, 0);
+    assert_eq!(doc(d).gray_calls.get(), warmed, "warm tiles need no render");
+    assert!(!s.set_interactive(true));
+    // A new zoom level is cold: the soft frame borrows the fit page warmed with the tiles.
+    s.set_zoom(3.0, 0.5, 0.5);
+    render_z(&mut s);
+    s.set_zoom(3.0, 0.2, 0.2);
+    render_z(&mut s);
+    assert_eq!(
+        doc(d).gray_calls.get(),
+        warmed,
+        "the fit page was warmed with the tiles"
+    );
+    assert!(s.set_interactive(false));
+}

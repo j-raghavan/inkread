@@ -12,7 +12,7 @@ apps (the firmware reader, Notes) than to **sideloaded** apps like inkread:
 
 | Capability | System apps | Sideloaded apps |
 |---|---|---|
-| Waveform selection (A2/DU-class fast modes vs quality modes) | Yes | **No** — no public API, and the privileged paths are blocked by SELinux for third-party apps |
+| Waveform selection (A2/DU-class fast modes vs quality modes) | Yes | **Coarse only** — no per-update waveform, but the global screen mode (Clear / Smooth / Speed) can be switched through the `eink` service (see below) |
 | Partial (dirty-rect) refresh | Yes | **No** — the panel path a sideloaded app can reach performs full-screen updates only |
 | Full-screen refresh | Yes | Yes — the firmware auto-refreshes on drawing, and a full flash can be requested |
 | Live pen ink | Firmware overlay | **Yes, same firmware overlay** — see below |
@@ -45,8 +45,13 @@ userspace) is real.
 
 ## What this means for feature requests
 
-- *"Add A2/fast mode like KOReader on Kobo"* — not possible sideloaded on this device; KOReader's
-  own Supernote port has the same ceiling (full-refresh via the public path).
+- *"Add A2/fast mode like KOReader on Kobo"* — **partly possible.** There is no per-update
+  waveform choice, but the system `eink` service lets an app switch the panel's global screen mode
+  (`EinkManager.setScreenMode`: 0 Clear, 1 Smooth, 2 Speed = A2 with dithering), the same switch
+  the firmware applies per app. inkread uses it as an *interaction mode*: Speed while a zoomed page
+  is panned, pinched or stepped, with every live frame pushed to the panel, then back to the
+  user's own mode and one full refresh once the view has been still for 0.7 s. Page turns and
+  everything at rest stay in the quality mode.
 - *"Partial refresh for the ink/UI"* — same answer; the firmware pen overlay already covers the
   case that matters most.
 - *"Configurable full-refresh interval"* (every N pages, manual refresh) — possible within the

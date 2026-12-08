@@ -106,4 +106,13 @@ class ZoomPolicyTest {
         assertTrue(ZoomPolicy.isNoChange(2f, 2f))
         assertFalse(ZoomPolicy.isNoChange(2f, 2.8f))
     }
+
+    @Test
+    fun aPinchNearTheLastUsedZoomSnapsToIt() {
+        assertTrue(ZoomPolicy.nearSticky(2.2f, 2f))
+        assertTrue(ZoomPolicy.nearSticky(1.75f, 2f))
+        assertFalse("too far", ZoomPolicy.nearSticky(2.5f, 2f))
+        assertFalse("no zoom used yet", ZoomPolicy.nearSticky(2f, 0f))
+        assertFalse("fit never snaps", ZoomPolicy.nearSticky(1f, 1.1f))
+    }
 }

@@ -11,8 +11,10 @@ pub mod gray;
 pub mod pixel_buffer;
 pub mod resample;
 pub mod viewport;
+pub mod zoom_tiles;
 
 pub use cache::{ByteLru, PageHash, RenderCache};
 pub use gray::{invert_in_place, to_grayscale, DitherMode, GRAY_LEVELS};
 pub use pixel_buffer::{ChannelOrder, PixelBuffer, BYTES_PER_PIXEL, CHANNEL_ORDER};
 pub use viewport::Viewport;
+pub use zoom_tiles::{TileKey, ZoomGeometry, ZoomTileCache};

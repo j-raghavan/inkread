@@ -129,6 +129,7 @@ impl ReaderSession {
         identity: Option<DocIdentity>,
     ) -> Self {
         let screen = Rect::full(viewport.width, viewport.height);
+        let gray_panel = caps.eink && !caps.color_screen;
         Self {
             document,
             policy: EinkRefreshPolicy::new(caps, screen),
@@ -157,6 +158,10 @@ impl ReaderSession {
             crop_margin: 0,
             crop_cache: std::cell::RefCell::new(None),
             render_quality: 1,
+            gray_panel,
+            interactive: false,
+            last_render_partial: false,
+            fit_gray: None,
         }
     }
 

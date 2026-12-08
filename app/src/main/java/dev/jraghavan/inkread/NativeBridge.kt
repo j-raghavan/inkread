@@ -94,6 +94,32 @@ object NativeBridge {
      *  cache hit (read-ahead). Best-effort — a failure is swallowed in the core. Engine-thread only. */
     external fun nativePrefetchPage(handle: Long, page: Int)
 
+    /** Warm up to [maxTiles] gray zoom tiles around the magnified view (and the top of the next
+     *  page), so a pan or a zoomed page turn composes from memory instead of re-rendering. Returns
+     *  true while tiles remain cold — call again, one slice at a time, while the engine is idle.
+     *  False at fit, on a colour panel, or on error (best-effort; never throws). Engine-thread only. */
+    external fun nativePrefetchZoomTiles(handle: Long, maxTiles: Int): Boolean
+
+    /** Warm up to [maxTiles] gray tiles of the WHOLE current page at [zoom] while the reader is at
+     *  fit, centre-out, so the next zoom to that level composes from memory. True while tiles remain
+     *  cold. False on a colour panel, a reflowed view or error (never throws). Engine-thread only. */
+    external fun nativePrefetchPageZoomTiles(handle: Long, zoom: Float, maxTiles: Int): Boolean
+
+    /** Warm the soft stand-in a live gesture shows over cold zoom tiles (the current page at fit,
+     *  gray, half size), so even the first zoom on a page shows at once. False on a colour panel, a
+     *  view that cannot magnify, or error (never throws). Engine thread. */
+    external fun nativePrefetchFitGray(handle: Long): Boolean
+
+    /** Enter or leave a live gesture: while on, a magnified frame never waits on pdfium — missing
+     *  zoom tiles are filled soft from the fit page. Returns whether the last frame was soft, so the
+     *  shell renders once more (crisp) when the gesture settles. Engine thread. */
+    external fun nativeSetInteractive(handle: Long, on: Boolean): Boolean
+
+    /** Render the current page straight into [bitmap]'s pixels (ARGB_8888, view-sized), skipping the
+     *  direct-buffer copy. False — nothing drawn — if the bitmap can't be used in place; the caller
+     *  then uses [nativeRenderPage]. Throws on a render error, like it. Engine-thread only. */
+    external fun nativeRenderPageToBitmap(handle: Long, bitmap: android.graphics.Bitmap): Boolean
+
     /** Parse an RSS/Atom feed into JSON `{title, items:[{title,url,published,summary}]}` (#66, feed
      *  title #268). Standalone — no document handle; the shell fetches the feed, the core parses
      *  it. Junk input gives a null title and no items. */

@@ -9,8 +9,8 @@ package dev.jraghavan.inkread
  * difference between a turn that feels immediate and one that visibly waits. But every condition
  * below exists to stop it doing harm, and each is easy to get subtly wrong:
  *
- * - **Only at fit.** A zoomed render is viewport-specific, so prefetching the next page at the
- *   current zoom caches something the reader will never see at that magnification.
+ * - **Only at fit.** This warms the *fit* render cache. A zoomed view warms its own gray zoom tiles
+ *   instead — around the view and the top of the next page — through `nativePrefetchZoomTiles`.
  * - **In the direction of travel.** Prefetching backwards while reading forwards evicts the page
  *   about to be needed.
  * - **Never twice for the same page.** Chrome repaints — opening the bar, drawing a selection,

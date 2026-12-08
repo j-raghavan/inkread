@@ -386,6 +386,24 @@ pub trait Document {
         self.render_page(index, buf)
     }
 
+    /// Render the content rectangle `rect` of the magnified page as tight 8-bit **gray** (`rect.w ×
+    /// rect.h` bytes into `out`) — the zoom-tile path. Same geometry as [`Self::render_zoom`] for a
+    /// `view_w × view_h` viewport at `zoom`: `rect` is in that magnified page's pixels, so a window
+    /// render and a tile render of the same pixels agree. Returns `Ok(false)` when the backend (or
+    /// its current view) has no gray zoom path; the session then falls back to `render_zoom`.
+    #[allow(clippy::too_many_arguments)]
+    fn render_zoom_gray(
+        &self,
+        _index: usize,
+        _view_w: u32,
+        _view_h: u32,
+        _zoom: f32,
+        _rect: crate::render::zoom_tiles::ContentRect,
+        _out: &mut [u8],
+    ) -> CoreResult<bool> {
+        Ok(false)
+    }
+
     /// Whether the **current** view honors pinch/zoom — true only when [`Self::render_zoom`] actually
     /// magnifies (a fixed-layout page that is not reflowed, RR25-FR3). The shell gates every zoom
     /// entry point on this so a pinch/double-tap on a reflowable view can't strand its zoom factor.

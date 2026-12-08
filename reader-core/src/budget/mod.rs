@@ -8,7 +8,7 @@
 //! are device-measured and out of scope here.
 
 use crate::persistence::BookId;
-use crate::render::{ByteLru, RenderCache};
+use crate::render::{ByteLru, RenderCache, ZoomTileCache};
 
 /// A bounded LRU of cover thumbnails keyed by [`BookId`] (RR13-FR2 / RR24-FR1) — a thin wrapper
 /// over [`ByteLru`], sized from the [`ResourceBudget`].
@@ -87,6 +87,7 @@ impl TrimLevel {
 pub struct Caches {
     render: RenderCache,
     cover: CoverCache,
+    zoom_tiles: ZoomTileCache,
 }
 
 impl Caches {
@@ -96,6 +97,7 @@ impl Caches {
         Self {
             render: RenderCache::with_capacity_bytes(budget.render_cache_bytes),
             cover: CoverCache::with_capacity_bytes(budget.cover_cache_bytes),
+            zoom_tiles: ZoomTileCache::with_capacity_bytes(budget.zoom_tile_bytes),
         }
     }
 
@@ -109,20 +111,30 @@ impl Caches {
         &mut self.cover
     }
 
-    /// Total bytes held across both caches.
-    #[must_use]
-    pub fn total_bytes(&self) -> usize {
-        self.render.bytes() + self.cover.bytes()
+    /// The gray zoom-tile cache (pan/zoom without a re-render).
+    pub fn zoom_tiles(&mut self) -> &mut ZoomTileCache {
+        &mut self.zoom_tiles
     }
 
-    /// React to memory pressure (RR24-FR3): `Moderate` drops the cover cache; `Critical` drops
-    /// everything. Deterministic and panic-free — always leaves the reader usable.
+    /// Total bytes held across every cache.
+    #[must_use]
+    pub fn total_bytes(&self) -> usize {
+        self.render.bytes() + self.cover.bytes() + self.zoom_tiles.bytes()
+    }
+
+    /// React to memory pressure (RR24-FR3): `Moderate` drops the cover cache and the zoom tiles
+    /// (both cheap to rebuild); `Critical` drops everything. Deterministic and panic-free — always
+    /// leaves the reader usable.
     pub fn trim(&mut self, level: TrimLevel) {
         match level {
-            TrimLevel::Moderate => self.cover.clear(),
+            TrimLevel::Moderate => {
+                self.cover.clear();
+                self.zoom_tiles.clear();
+            }
             TrimLevel::Critical => {
                 self.render.clear();
                 self.cover.clear();
+                self.zoom_tiles.clear();
             }
         }
     }
@@ -136,6 +148,9 @@ pub struct ResourceBudget {
     pub render_cache_bytes: usize,
     /// Byte ceiling for the cover-thumbnail (RR13-FR2) cache.
     pub cover_cache_bytes: usize,
+    /// Byte ceiling for the gray zoom-tile cache (pan without a re-render). One byte a pixel: 48 MiB
+    /// holds a whole 1920×2560 page at ~2.5×, or a 1404×1872 page at ~3.5×.
+    pub zoom_tile_bytes: usize,
     /// Hard cap on a single rendered page's pixel count — the OOM guard (RR24-FR2).
     pub max_page_pixels: u64,
 }
@@ -149,6 +164,7 @@ impl ResourceBudget {
         Self {
             render_cache_bytes: 64 << 20,
             cover_cache_bytes: 8 << 20,
+            zoom_tile_bytes: 48 << 20,
             max_page_pixels: 16_000_000,
         }
     }
@@ -249,6 +265,7 @@ mod tests {
         let budget = ResourceBudget {
             render_cache_bytes: 1 << 20,
             cover_cache_bytes: 1 << 20,
+            zoom_tile_bytes: 1 << 20,
             max_page_pixels: 1_000_000,
         };
         let mut c = Caches::new(&budget);

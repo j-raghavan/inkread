@@ -48,6 +48,16 @@ object ZoomPolicy {
      */
     fun leavingFit(from: Float, to: Float): Boolean = from <= 1f && to > 1f
 
+    /** How close (relative) a pinch from fit must land to the last used zoom to snap to it. */
+    const val STICKY_BAND = 0.15f
+
+    /**
+     * Whether `zoom` is close enough to `sticky` (the zoom last used; `<= 1` = none) to snap to it.
+     * The snap is what lets fit pre-warm one level and have the reader's next pinch land on it.
+     */
+    fun nearSticky(zoom: Float, sticky: Float): Boolean =
+        sticky > 1f && zoom > 1f && kotlin.math.abs(zoom / sticky - 1f) <= STICKY_BAND
+
     /** Whether a zoom change is a no-op, so the caller can skip a render and its EPD flash. */
     fun isNoChange(from: Float, to: Float): Boolean = from == to
 }

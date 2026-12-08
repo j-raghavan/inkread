@@ -150,6 +150,20 @@ pub struct ReaderSession {
     /// Render quality (RR4 — KOReader): `0` = low (sub-sample), `1` = default, `2` = high
     /// (supersample then downscale → smoother e-ink text).
     render_quality: u8,
+    /// Whether the panel shows gray only (e-ink, not a colour screen). Gates the gray zoom-tile path
+    /// ([`Self::prefetch_zoom_tiles`]): rendering a magnified page as gray loses nothing a gray panel
+    /// could show, and costs a quarter of RGBA — but would drop colour on an LCD.
+    gray_panel: bool,
+    /// A gesture (pan, pinch, zoom step) is in progress: a magnified frame must not wait on pdfium.
+    /// Missing zoom tiles are then filled from [`Self::fit_gray`] scaled up — soft, but instant —
+    /// and the shell re-renders crisp when the gesture settles ([`Self::set_interactive`]).
+    interactive: bool,
+    /// Whether the last magnified frame used that soft fill (so the settle must re-render).
+    last_render_partial: bool,
+    /// The current page at fit as raw gray at half the view's size (before contrast/night) — the
+    /// source of the soft fill: `(page, width, height, pixels)`. Warmed with the zoom tiles (or on
+    /// first need); dropped with the render caches.
+    fit_gray: Option<(usize, u32, u32, Vec<u8>)>,
 }
 
 /// Render-quality step → render-scale factor (RR4): low `0.75×`, default `1.0×`, high `1.5×`.

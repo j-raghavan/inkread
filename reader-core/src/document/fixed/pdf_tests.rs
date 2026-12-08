@@ -821,3 +821,182 @@ fn write_bmp(path: &std::path::Path, rgba: &[u8], w: u32, h: u32) {
         .and_then(|mut f| f.write_all(&out))
         .expect("write bmp");
 }
+
+// ---- gray zoom tiles + fit scratch reuse (pan/zoom performance) ----
+
+fn minimal_doc() -> PdfBackend {
+    let bytes = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/minimal.pdf"
+    ))
+    .expect("fixture present");
+    PdfBackend::open(bytes).expect("open fixture")
+}
+
+fn gray_rect(
+    doc: &PdfBackend,
+    view: (u32, u32),
+    z: f32,
+    (x, y, w, h): (i32, i32, u32, u32),
+) -> Vec<u8> {
+    let mut out = vec![0u8; (w * h) as usize];
+    let rect = crate::render::zoom_tiles::ContentRect { x, y, w, h };
+    assert!(doc
+        .render_zoom_gray(0, view.0, view.1, z, rect, &mut out)
+        .expect("gray zoom render"));
+    out
+}
+
+/// A tile cut from the grid must show the same pixels as the same spot of a bigger window render —
+/// otherwise a pan that composes tiles would differ (seams, shifts) from the window it replaced.
+#[test]
+fn a_gray_zoom_tile_matches_the_same_pixels_of_a_window() {
+    let _s = pdfium_serial();
+    if !host_pdfium_available() {
+        eprintln!(
+            "SKIP a_gray_zoom_tile_matches_the_same_pixels_of_a_window: host libpdfium UNVERIFIED"
+        );
+        return;
+    }
+    let doc = minimal_doc();
+    let (vw, vh, z) = (600u32, 800u32, 2.0f32); // content 1200×1600
+                                                // A window over the filled rectangle (content y ≈ 1080..1400), and a tile inside it.
+    let (wx, wy, ww, wh) = (0, 900, 1200u32, 700u32);
+    let window = gray_rect(&doc, (vw, vh), z, (wx, wy, ww, wh));
+    let (tx, ty, tw, th) = (512, 1024, 512u32, 512u32);
+    let tile = gray_rect(&doc, (vw, vh), z, (tx, ty, tw, th));
+    let mut worst = 0u8;
+    let mut ink = 0;
+    for j in 0..th as i32 {
+        for i in 0..tw as i32 {
+            let t = tile[(j * tw as i32 + i) as usize];
+            let w = window[((ty - wy + j) * ww as i32 + (tx - wx + i)) as usize];
+            worst = worst.max(t.abs_diff(w));
+            if t < 128 {
+                ink += 1;
+            }
+        }
+    }
+    assert!(ink > 1000, "the tile has content (ink_px={ink})");
+    assert!(worst <= 2, "tile vs window differ by up to {worst} levels");
+}
+
+/// The gray render is the RGBA zoom render seen in gray: same geometry, same pixels within
+/// anti-aliasing noise. (The fixture is black on white, so R = G = B.)
+#[test]
+fn the_gray_zoom_render_matches_the_rgba_one() {
+    let _s = pdfium_serial();
+    if !host_pdfium_available() {
+        eprintln!("SKIP the_gray_zoom_render_matches_the_rgba_one: host libpdfium UNVERIFIED");
+        return;
+    }
+    let doc = minimal_doc();
+    let (vw, vh, z, ox, oy) = (600u32, 800u32, 2.0f32, 300i32, 700i32);
+    let mut px = vec![0u8; (vw * vh * 4) as usize];
+    let mut pb = PixelBuffer::from_rgba(&mut px, vw, vh).unwrap();
+    doc.render_zoom(0, &mut pb, z, ox, oy).unwrap();
+    let gray = gray_rect(&doc, (vw, vh), z, (ox, oy, vw, vh));
+    let off = pb
+        .bytes()
+        .chunks_exact(4)
+        .zip(gray.iter())
+        .filter(|(p, g)| p[0].abs_diff(**g) > 8)
+        .count();
+    let ink = gray.iter().filter(|g| **g < 128).count();
+    assert!(ink > 1000, "the window has content (ink_px={ink})");
+    assert!(
+        off * 1000 <= (vw * vh) as usize,
+        "{off} pixels differ by more than 8 levels"
+    );
+}
+
+/// Panning an overflowing fit (fit-to-width on a page taller than the panel) reuses the page
+/// already rendered into the scratch — and the result is byte-identical to a fresh render.
+#[test]
+fn panning_a_fit_to_width_page_reuses_the_render_and_matches_a_fresh_one() {
+    let _s = pdfium_serial();
+    if !host_pdfium_available() {
+        eprintln!("SKIP panning_a_fit_to_width_page_reuses_the_render: host libpdfium UNVERIFIED");
+        return;
+    }
+    let (w, h) = (600u32, 300u32); // a 300×400 pt page fit to 600 wide is 800 tall → overflows
+    let render = |doc: &PdfBackend, pan: f32| {
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        let mut pb = PixelBuffer::from_rgba(&mut px, w, h).unwrap();
+        doc.render_fit(0, &mut pb, FitMode::Width, 0.0, pan)
+            .unwrap();
+        px
+    };
+    let warm = minimal_doc();
+    let top = render(&warm, 0.0);
+    let key = warm.fit_key.get();
+    assert!(key.is_some(), "the scratch now names what it holds");
+    let panned = render(&warm, 0.7);
+    assert_eq!(warm.fit_key.get(), key, "the pan did not re-render");
+    assert_ne!(top, panned, "the pan moved the window");
+    assert_eq!(panned, render(&minimal_doc(), 0.7), "reuse == fresh render");
+    // A different fit is a different key: it must render, not reuse.
+    let mut px = vec![0u8; (w * h * 4) as usize];
+    let mut pb = PixelBuffer::from_rgba(&mut px, w, h).unwrap();
+    warm.render_fit(0, &mut pb, FitMode::Height, 0.0, 0.0)
+        .unwrap();
+    assert_ne!(warm.fit_key.get(), key);
+}
+
+/// End to end on a real page: a gray-panel session serves a pan from warm tiles, and what it shows
+/// is the RGBA zoom render (the colour-panel path) seen in gray.
+#[test]
+fn a_session_pans_a_real_page_from_tiles_and_matches_the_rgba_path() {
+    use crate::render::Viewport;
+    use crate::session::ReaderSession;
+    use device_eink::DeviceCapabilities;
+    let _s = pdfium_serial();
+    if !host_pdfium_available() {
+        eprintln!("SKIP a_session_pans_a_real_page_from_tiles: host libpdfium UNVERIFIED");
+        return;
+    }
+    let (w, h) = (600u32, 800u32);
+    let gray_caps = DeviceCapabilities::controllable_epd();
+    let mut colour_caps = gray_caps;
+    colour_caps.color_screen = true;
+    let mut gray =
+        ReaderSession::with_document(Box::new(minimal_doc()), gray_caps, Viewport::new(w, h, 226));
+    let mut rgba = ReaderSession::with_document(
+        Box::new(minimal_doc()),
+        colour_caps,
+        Viewport::new(w, h, 226),
+    );
+    let frame = |s: &mut ReaderSession| {
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        let mut pb = PixelBuffer::from_rgba(&mut px, w, h).unwrap();
+        s.render_current(&mut pb).unwrap();
+        px
+    };
+    gray.set_zoom(2.0, 0.5, 0.5);
+    frame(&mut gray);
+    while gray.prefetch_zoom_tiles(8).unwrap() {}
+    let held = gray.caches().zoom_tiles().len();
+    assert!(held > 0, "the neighbourhood was warmed");
+    for (px_, py_) in [(0.3, 0.6), (0.6, 0.8)] {
+        gray.set_zoom(2.0, px_, py_);
+        rgba.set_zoom(2.0, px_, py_);
+        let g = frame(&mut gray);
+        let c = frame(&mut rgba);
+        let off = g
+            .chunks_exact(4)
+            .zip(c.chunks_exact(4))
+            .filter(|(a, b)| a[0].abs_diff(b[0]) > 8)
+            .count();
+        let ink = g.chunks_exact(4).filter(|p| p[0] < 128).count();
+        assert!(ink > 1000, "pan ({px_},{py_}) shows content (ink_px={ink})");
+        assert!(
+            off * 1000 <= (w * h) as usize,
+            "pan ({px_},{py_}): {off} px differ"
+        );
+    }
+    assert_eq!(
+        gray.caches().zoom_tiles().len(),
+        held,
+        "the pans rendered no new tiles"
+    );
+}
