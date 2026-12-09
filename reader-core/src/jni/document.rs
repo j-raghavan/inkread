@@ -111,11 +111,12 @@ fn read_document_file(path: &str) -> CoreResult<Vec<u8>> {
 }
 
 // =====================================================================================
-// nativeOpenDocumentWithStore(path, capsBytes, w, h, dpi, dbPath, bookId) : long
+// nativeOpenDocumentWithStore(path, capsBytes, w, h, dpi, dbPath, bookId, …, totalRam) : long
 // Opens a PDF AND attaches a SQLite-backed store (RR12 / RR27 session restore): the saved
 // reading position for `bookId` is resumed (clamped to the document range) and persisted
 // e-ink settings are applied to the policy (RR23 ↔ RR3). `dbPath` is a host filesystem path
 // the shell owns under app storage; `bookId` is the stable per-book identity (≤512 chars).
+// `totalRam` is the RAM the device reports, in bytes (0 = unknown); it sizes the zoom-tile cache.
 // =====================================================================================
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_jraghavan_inkread_NativeBridge_nativeOpenDocumentWithStore<
@@ -136,6 +137,7 @@ pub extern "system" fn Java_dev_jraghavan_inkread_NativeBridge_nativeOpenDocumen
     align_code: jint,
     columns: jint,
     margin_pct: jint,
+    total_ram: jlong,
 ) -> jlong {
     env.with_env(|env| -> jni::errors::Result<jlong> {
         let path: String = path.try_to_string(env)?;
@@ -180,7 +182,9 @@ pub extern "system" fn Java_dev_jraghavan_inkread_NativeBridge_nativeOpenDocumen
             }
         };
         match opened {
-            Ok(session) => {
+            Ok(mut session) => {
+                // Before any tile is rendered. A negative value is not a size: unknown.
+                session.set_device_ram(u64::try_from(total_ram).unwrap_or(0));
                 // Report pagination progress (and accept cancellation) for whatever this document
                 // lays out from here on (#161).
                 session.set_pagination_progress(Box::new(AtomicPaginationProgress));

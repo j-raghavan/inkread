@@ -215,6 +215,14 @@ impl ReaderSession {
         self.caches.trim(level);
     }
 
+    /// Size the zoom-tile cache to a device whose kernel reports `total_ram` bytes
+    /// ([`crate::budget::zoom_tile_bytes_for_ram`]; `0` = unknown, the full budget). Called once, as
+    /// the session opens, before any tile is rendered.
+    pub fn set_device_ram(&mut self, total_ram: u64) {
+        self.caches
+            .set_zoom_tile_budget(crate::budget::zoom_tile_bytes_for_ram(total_ram));
+    }
+
     /// Total page count.
     #[must_use]
     pub fn page_count(&self) -> usize {
