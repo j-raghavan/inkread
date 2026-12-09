@@ -20,6 +20,25 @@ impl ReaderSession {
         self.contrast
     }
 
+    /// Enable/disable ordered dithering of fixed-layout pages to the panel's gray levels (RR4-FR3).
+    /// A gray e-ink panel shows only [`GRAY_LEVELS`](crate::render::GRAY_LEVELS) grays, so a smooth
+    /// 8-bit gradient bands on it; dithered, it reads as a gradient. No effect on a colour panel or a
+    /// reflowed view. Re-render to apply.
+    pub fn set_dither(&mut self, on: bool) {
+        self.dither = on;
+    }
+
+    /// Whether dithering is requested ([`Self::set_dither`]).
+    #[must_use]
+    pub fn dither(&self) -> bool {
+        self.dither
+    }
+
+    /// Whether renders are dithered right now: requested, on a gray panel, for a fixed-layout view.
+    pub(super) fn dither_active(&self) -> bool {
+        self.dither && self.gray_panel && self.document.is_magnifiable()
+    }
+
     /// Enable/disable night mode (invert the page; RR4). Re-render to apply.
     pub fn set_night(&mut self, on: bool) {
         self.night = on;

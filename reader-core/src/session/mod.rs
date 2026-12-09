@@ -154,6 +154,9 @@ pub struct ReaderSession {
     /// ([`Self::prefetch_zoom_tiles`]): rendering a magnified page as gray loses nothing a gray panel
     /// could show, and costs a quarter of RGBA — but would drop colour on an LCD.
     gray_panel: bool,
+    /// Ordered-dither fixed-layout pages to the panel's gray levels (RR4-FR3). Off until the shell
+    /// turns it on ([`Self::set_dither`]); honored only on a gray panel ([`Self::dither_active`]).
+    dither: bool,
     /// A gesture (pan, pinch, zoom step) is in progress: a magnified frame must not wait on pdfium.
     /// Missing zoom tiles are then filled from [`Self::fit_gray`] scaled up — soft, but instant —
     /// and the shell re-renders crisp when the gesture settles ([`Self::set_interactive`]).

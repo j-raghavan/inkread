@@ -46,6 +46,138 @@ fn quantize(value: u8, levels: u16) -> u8 {
 /// (scaled to the quantization step at use).
 const BAYER_4X4: [[i32; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
 
+/// Ordered (Bayer 4×4) dither of gray `v` at pixel `(x, y)` to one of `levels` steps — the single
+/// formula every dithered path shares, so the fit page, the zoom tiles and the soft fill agree.
+/// Pure white and pure black are never dithered (paper stays clean, solid text stays solid).
+#[must_use]
+pub fn ordered_level(v: u8, x: usize, y: usize, levels: u16) -> u8 {
+    // Bayer offset centered around 0, scaled to the quantization step.
+    let step = 255 / i32::from(levels - 1);
+    let threshold = BAYER_4X4[y % 4][x % 4] - 8; // -8..7
+    let nudged = (i32::from(v) + threshold * step / 16).clamp(0, 255) as u8;
+    quantize(nudged, levels)
+}
+
+/// [`ordered_level`] precomputed through a tone curve: `t[(y % 4) * 4 + x % 4][g]` is gray `g`
+/// mapped by `base` (contrast / night) then dithered at that matrix cell. 4 KiB; built per render.
+pub struct OrderedTables {
+    /// One 256-entry table per cell of the 4×4 matrix, row-major.
+    pub t: [[u8; 256]; 16],
+}
+
+impl OrderedTables {
+    /// Tables for tone curve `base` (identity for an already-toned buffer) at `levels` steps.
+    #[must_use]
+    pub fn new(base: &[u8; 256], levels: u16) -> Self {
+        let mut t = [[0u8; 256]; 16];
+        for (cell, table) in t.iter_mut().enumerate() {
+            for (g, out) in table.iter_mut().enumerate() {
+                *out = ordered_level(base[g], cell % 4, cell / 4, levels);
+            }
+        }
+        Self { t }
+    }
+}
+
+/// Ordered-dither an RGBA page in place to `levels` gray steps (luma of R,G,B into all three,
+/// α untouched), with the matrix anchored at the buffer's origin. The fit-page path on a gray panel:
+/// the panel shows only `levels` grays, so a smooth gradient handed over at 8 bits bands; dithered,
+/// it reads as a gradient.
+pub fn dither_ordered_in_place(buf: &mut PixelBuffer<'_>, levels: u16) {
+    let order: ChannelOrder = CHANNEL_ORDER;
+    let width = buf.width() as usize;
+    if width == 0 {
+        return;
+    }
+    let mut identity = [0u8; 256];
+    for (i, v) in identity.iter_mut().enumerate() {
+        *v = i as u8;
+    }
+    let tables = OrderedTables::new(&identity, levels);
+    let luma_t = LumaTables::new();
+    // Word path: RGBA bytes in a little-endian u32 (R low, α high), the layout this core renders.
+    let words =
+        cfg!(target_endian = "little") && (order.r, order.g, order.b, order.a) == (0, 1, 2, 3);
+    for (y, row) in buf
+        .bytes_mut()
+        .chunks_exact_mut(width * BYTES_PER_PIXEL)
+        .enumerate()
+    {
+        let r0 = (y % 4) * 4;
+        let c = [
+            &tables.t[r0],
+            &tables.t[r0 + 1],
+            &tables.t[r0 + 2],
+            &tables.t[r0 + 3],
+        ];
+        // SAFETY: every bit pattern is a valid `u32`; a misaligned row takes the byte path.
+        let (head, mid, tail) = unsafe { row.align_to_mut::<u32>() };
+        if words && head.is_empty() && tail.is_empty() {
+            // Four pixels — one turn of the matrix — per step, so each table is a fixed index.
+            let px = |w: u32, t: &[u8; 256]| {
+                if w | 0xFF00_0000 == u32::MAX {
+                    return w; // paper white never dithers: most of a page, skipped
+                }
+                let v = u32::from(t[luma_t.of(w) as usize]);
+                (w & 0xFF00_0000) | (v * 0x0001_0101)
+            };
+            let mut quads = mid.chunks_exact_mut(4);
+            for q in &mut quads {
+                q[0] = px(q[0], c[0]);
+                q[1] = px(q[1], c[1]);
+                q[2] = px(q[2], c[2]);
+                q[3] = px(q[3], c[3]);
+            }
+            for (k, w) in quads.into_remainder().iter_mut().enumerate() {
+                *w = px(*w, c[k]);
+            }
+        } else {
+            for (x, px) in row.chunks_exact_mut(BYTES_PER_PIXEL).enumerate() {
+                let w = u32::from_le_bytes([px[order.r], px[order.g], px[order.b], 0]);
+                let v = c[x % 4][luma_t.of(w) as usize];
+                px[order.r] = v;
+                px[order.g] = v;
+                px[order.b] = v;
+            }
+        }
+    }
+}
+
+/// Rec. 601 luma in 8.8 fixed point by table — three lookups and two adds per pixel. On the
+/// e-ink tablets' small in-order cores the three multiplies of the direct formula cost more than
+/// the rest of the dither pass together. Exact for gray (`r == g == b`); within one step of
+/// [`luma`] otherwise.
+struct LumaTables {
+    r: [u32; 256],
+    g: [u32; 256],
+    b: [u32; 256],
+}
+
+impl LumaTables {
+    fn new() -> Self {
+        let mut t = Self {
+            r: [0; 256],
+            g: [0; 256],
+            b: [0; 256],
+        };
+        for i in 0..256u32 {
+            t.r[i as usize] = 77 * i + 128; // the rounding rides on red
+            t.g[i as usize] = 150 * i;
+            t.b[i as usize] = 29 * i;
+        }
+        t
+    }
+
+    /// Luma of the R, G, B in the low three bytes of `w`.
+    #[inline]
+    fn of(&self, w: u32) -> u32 {
+        (self.r[(w & 0xFF) as usize]
+            + self.g[((w >> 8) & 0xFF) as usize]
+            + self.b[((w >> 16) & 0xFF) as usize])
+            >> 8
+    }
+}
+
 /// Convert `buf` to `levels`-step grayscale in place, writing the gray value into all of
 /// R,G,B (per [`CHANNEL_ORDER`]) and leaving α untouched. Reads channels in R,G,B order.
 pub fn to_grayscale(buf: &mut PixelBuffer<'_>, mode: DitherMode, levels: u16) {
@@ -67,15 +199,7 @@ pub fn to_grayscale(buf: &mut PixelBuffer<'_>, mode: DitherMode, levels: u16) {
 
         let gray = match mode {
             DitherMode::None => quantize(y, levels),
-            DitherMode::Ordered => {
-                let x = i % width;
-                let row = i / width;
-                // Bayer offset centered around 0, scaled to the quantization step.
-                let step = 255 / i32::from(levels - 1);
-                let threshold = BAYER_4X4[row % 4][x % 4] - 8; // -8..7
-                let nudged = (i32::from(y) + threshold * step / 16).clamp(0, 255) as u8;
-                quantize(nudged, levels)
-            }
+            DitherMode::Ordered => ordered_level(y, i % width, i / width, levels),
             DitherMode::FloydSteinberg => unreachable!("dispatched to floyd_steinberg above"),
         };
 
@@ -146,6 +270,64 @@ pub fn invert_in_place(buf: &mut PixelBuffer<'_>) {
 mod tests {
     use super::*;
     use crate::render::pixel_buffer::PixelBuffer;
+
+    #[test]
+    fn the_fast_ordered_pass_matches_the_reference_and_spares_paper_and_ink() {
+        let (w, h) = (37u32, 9u32);
+        let mut a = vec![0u8; (w * h * 4) as usize];
+        for (i, px) in a.chunks_exact_mut(4).enumerate() {
+            let v = ((i * 255) / (w * h) as usize) as u8;
+            px.copy_from_slice(&[v, v, v, 255]);
+        }
+        a[..4].copy_from_slice(&[255, 255, 255, 255]);
+        a[4..8].copy_from_slice(&[0, 0, 0, 255]);
+        let mut b = a.clone();
+        to_grayscale(
+            &mut PixelBuffer::from_rgba(&mut a, w, h).unwrap(),
+            DitherMode::Ordered,
+            GRAY_LEVELS,
+        );
+        dither_ordered_in_place(
+            &mut PixelBuffer::from_rgba(&mut b, w, h).unwrap(),
+            GRAY_LEVELS,
+        );
+        assert_eq!(a, b);
+        assert_eq!(&b[..8], &[255, 255, 255, 255, 0, 0, 0, 255]);
+        assert!(b.chunks_exact(4).all(|p| p[0] % 17 == 0 && p[3] == 255));
+        // Colour: every pixel lands on a panel level within a step of its luma; α is kept.
+        let mut col = vec![0u8; 8 * 8 * 4];
+        for (i, px) in col.chunks_exact_mut(4).enumerate() {
+            px.copy_from_slice(&[
+                (i * 37 % 256) as u8,
+                (i * 91 % 256) as u8,
+                (i * 13 % 256) as u8,
+                200,
+            ]);
+        }
+        let src = col.clone();
+        dither_ordered_in_place(
+            &mut PixelBuffer::from_rgba(&mut col, 8, 8).unwrap(),
+            GRAY_LEVELS,
+        );
+        for (o, i) in col.chunks_exact(4).zip(src.chunks_exact(4)) {
+            let l = i32::from(luma(i[0], i[1], i[2]));
+            assert_eq!((o[0], o[1], o[2], o[3]), (o[0], o[0], o[0], 200));
+            assert!(
+                o[0] % 17 == 0 && (i32::from(o[0]) - l).abs() <= 17,
+                "{i:?} -> {o:?}"
+            );
+        }
+        // A flat mid-gray between two levels comes out as a mix of both, not one band.
+        let mut flat = vec![0u8; 16 * 16 * 4];
+        for px in flat.chunks_exact_mut(4) {
+            px.copy_from_slice(&[128, 128, 128, 255]);
+        }
+        dither_ordered_in_place(&mut PixelBuffer::from_rgba(&mut flat, 16, 16).unwrap(), 16);
+        let lo = flat.chunks_exact(4).filter(|p| p[0] == 119).count();
+        let hi = flat.chunks_exact(4).filter(|p| p[0] == 136).count();
+        assert_eq!(lo + hi, 256);
+        assert!(lo > 0 && hi > 0);
+    }
 
     #[test]
     fn luma_pure_channels() {

@@ -48,6 +48,11 @@ number is given in parentheses.
   the page moves, so pans and pinches update much more fluidly; once you stop for a moment the panel
   returns to your normal display mode with one clean refresh. Page turns and reading at rest are
   unchanged.
+- **Smooth gradients in photos and tinted backgrounds on grayscale e-ink.** The panel shows 16
+  grays, so a photo's sky or a shaded background used to break into visible bands. PDF and comic
+  pages are now dithered to the panel's grays, at fit and while zoomed, so they read as smooth
+  tones; contrast, night mode and the style presets apply as before. Text-only (reflowed) views are
+  unchanged.
 - **Pinching or panning into a part of a zoomed PDF that is not rendered yet no longer stalls.**
   During the gesture the missing area is filled at once from the whole page, scaled up (briefly
   soft), and drawn sharp when you stop. The pinch preview is also drawn off the UI thread, so the

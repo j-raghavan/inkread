@@ -1022,6 +1022,9 @@ class ReaderActivity : Activity(), SurfaceHolder.Callback {
             try { NativeBridge.nativeSetContrast(docHandle, displayPrefs.contrast) } catch (e: RuntimeException) {}
             // Re-apply night mode (invert); default off (RR4 / style presets).
             try { NativeBridge.nativeSetNight(docHandle, displayPrefs.night) } catch (e: RuntimeException) {}
+            // Dither fixed-layout pages to the panel's 16 grays: handed 8-bit gray, the panel bands
+            // smooth gradients (photos, tinted backgrounds). The core only applies it on a gray panel.
+            try { NativeBridge.nativeSetDither(docHandle, true) } catch (e: RuntimeException) {}
             // Re-apply the saved page fit mode (RR4); default Page/contain.
             try { NativeBridge.nativeSetFit(docHandle, displayPrefs.fit) } catch (e: RuntimeException) {}
             // Re-apply the saved auto-crop + margin (RR4); default off.

@@ -217,24 +217,119 @@ fn expand_row(src: &[u8], dst: &mut [u8], lut: &PixelLut) {
     }
 }
 
-/// Fill RGBA pixels with white seen through `lut` (the page background outside the content).
+/// How gray becomes the panel's pixels: the display tone curve (contrast / night) and whether to
+/// ordered-dither to the panel's [`GRAY_LEVELS`](crate::render::GRAY_LEVELS). A bare tone table
+/// converts into an undithered `Tone`.
+#[derive(Debug, Clone, Copy)]
+pub struct Tone<'a> {
+    /// The tone curve, gray → gray.
+    pub lut: &'a [u8; 256],
+    /// Ordered-dither to the panel's gray levels, anchored to **content** pixels so the pattern
+    /// moves with the page while panning instead of crawling over it.
+    pub dither: bool,
+}
+
+impl<'a> From<&'a [u8; 256]> for Tone<'a> {
+    fn from(lut: &'a [u8; 256]) -> Self {
+        Self { lut, dither: false }
+    }
+}
+
+/// Gray rows → RGBA through a [`Tone`].
+enum Expander {
+    Plain(Box<PixelLut>),
+    /// One RGBA table per cell of the 4×4 dither matrix (16 KiB).
+    Dither(Box<[[u32; 256]; 16]>),
+}
+
+impl Expander {
+    fn new(tone: Tone<'_>) -> Self {
+        if !tone.dither {
+            return Self::Plain(Box::new(PixelLut::new(tone.lut)));
+        }
+        let tables = crate::render::gray::OrderedTables::new(tone.lut, crate::render::GRAY_LEVELS);
+        let mut px = Box::new([[0u32; 256]; 16]);
+        for (dst, src) in px.iter_mut().zip(tables.t.iter()) {
+            for (d, &v) in dst.iter_mut().zip(src.iter()) {
+                *d = u32::from_ne_bytes([v, v, v, 255]);
+            }
+        }
+        Self::Dither(px)
+    }
+
+    /// The page background (white through the tone curve; white never dithers).
+    fn bg(&self) -> u32 {
+        match self {
+            Self::Plain(l) => l.px[255],
+            Self::Dither(t) => t[0][255],
+        }
+    }
+
+    /// Expand `src` (content pixels starting at `(x0, y)`) into `dst`.
+    fn row(&self, src: &[u8], dst: &mut [u8], x0: i32, y: i32) {
+        match self {
+            Self::Plain(l) => expand_row(src, dst, l),
+            Self::Dither(t) => {
+                // The four tables this row cycles through, rotated so `c[i]` serves `src[i]`.
+                let r = ((y & 3) as usize) * 4;
+                let xs = (x0 & 3) as usize;
+                let c = [
+                    &t[r + xs],
+                    &t[r + ((xs + 1) & 3)],
+                    &t[r + ((xs + 2) & 3)],
+                    &t[r + ((xs + 3) & 3)],
+                ];
+                // SAFETY: as in `expand_row` — any bit pattern is a valid `u32`; an unaligned
+                // head/tail takes the byte path.
+                let (head, mid, tail) = unsafe { dst.align_to_mut::<u32>() };
+                if head.is_empty() && tail.is_empty() {
+                    let mut s4 = src.chunks_exact(4);
+                    let mut d4 = mid.chunks_exact_mut(4);
+                    for (s, d) in (&mut s4).zip(&mut d4) {
+                        d[0] = c[0][s[0] as usize];
+                        d[1] = c[1][s[1] as usize];
+                        d[2] = c[2][s[2] as usize];
+                        d[3] = c[3][s[3] as usize];
+                    }
+                    for (i, (s, d)) in s4.remainder().iter().zip(d4.into_remainder()).enumerate() {
+                        *d = c[i][*s as usize];
+                    }
+                } else {
+                    for (i, (g, px)) in src.iter().zip(dst.chunks_exact_mut(4)).enumerate() {
+                        px.copy_from_slice(&c[i & 3][*g as usize].to_ne_bytes());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Fill RGBA pixels with `bg` (the page background outside the content).
 #[inline]
-fn fill_bg(dst: &mut [u8], lut: &PixelLut) {
-    let bg = lut.px[255].to_ne_bytes();
+fn fill_bg_px(dst: &mut [u8], bg: u32) {
+    let bg = bg.to_ne_bytes();
     for px in dst.chunks_exact_mut(4) {
         px.copy_from_slice(&bg);
     }
 }
 
-/// Copy a tight gray `src` window (`view_w × view_h`) to the RGBA `buf` through `lut`.
-pub fn expand_window(src: &[u8], buf: &mut PixelBuffer<'_>, lut: &[u8; 256]) {
-    let lut = &PixelLut::new(lut);
+/// Copy a tight gray `src` window (`view_w × view_h`, its top-left at content `(off_x, off_y)`) to
+/// the RGBA `buf` through `tone`.
+pub fn expand_window<'a>(
+    src: &[u8],
+    buf: &mut PixelBuffer<'_>,
+    tone: impl Into<Tone<'a>>,
+    off_x: i32,
+    off_y: i32,
+) {
+    let ex = Expander::new(tone.into());
     let w = buf.width() as usize;
-    for (srow, drow) in src
+    for (j, (srow, drow)) in src
         .chunks_exact(w)
         .zip(buf.bytes_mut().chunks_exact_mut(w * 4))
+        .enumerate()
     {
-        expand_row(srow, drow, lut);
+        ex.row(srow, drow, off_x, off_y + j as i32);
     }
 }
 
@@ -295,7 +390,7 @@ impl ZoomTileCache {
     /// Compose the window at `(off_x, off_y)` into `buf` from held tiles, through `lut`. Returns
     /// `false` — leaving `buf` untouched — if any tile the window needs is missing.
     #[allow(clippy::too_many_arguments)] // geometry + key + window + target + lut, all distinct
-    pub fn compose(
+    pub fn compose<'a>(
         &mut self,
         geo: &ZoomGeometry,
         page: u32,
@@ -303,7 +398,7 @@ impl ZoomTileCache {
         off_x: i32,
         off_y: i32,
         buf: &mut PixelBuffer<'_>,
-        lut: &[u8; 256],
+        tone: impl Into<Tone<'a>>,
     ) -> bool {
         let tiles = geo.tiles_for_window(off_x, off_y);
         let key = |(tx, ty): (u32, u32)| TileKey {
@@ -315,7 +410,7 @@ impl ZoomTileCache {
         if tiles.iter().any(|&t| !self.inner.contains(&key(t))) {
             return false;
         }
-        let lut = &PixelLut::new(lut);
+        let ex = Expander::new(tone.into());
         let bw = buf.width() as i32;
         let bh = buf.height() as i32;
         // Whatever no tile covers (outside the content) is page white. Only a window hanging off
@@ -325,7 +420,7 @@ impl ZoomTileCache {
             && off_x + bw <= geo.content_w as i32
             && off_y + bh <= geo.content_h as i32;
         if !inside {
-            fill_bg(buf.bytes_mut(), lut);
+            fill_bg_px(buf.bytes_mut(), ex.bg());
         }
         let dst = buf.bytes_mut();
         for t in tiles {
@@ -345,7 +440,7 @@ impl ZoomTileCache {
             for y in y0..y1 {
                 let s = ((y - r.y) as usize) * (r.w as usize) + (x0 - r.x) as usize;
                 let d = (((y - off_y) * bw + (x0 - off_x)) as usize) * 4;
-                expand_row(&bytes[s..s + n], &mut dst[d..d + n * 4], lut);
+                ex.row(&bytes[s..s + n], &mut dst[d..d + n * 4], x0, y);
             }
         }
         true
@@ -357,7 +452,7 @@ impl ZoomTileCache {
     /// instant: a live gesture shows the right content everywhere instead of waiting on pdfium.
     /// Returns how many of the window's tiles were missing (0 = the frame is fully crisp).
     #[allow(clippy::too_many_arguments)]
-    pub fn compose_soft(
+    pub fn compose_soft<'a>(
         &mut self,
         geo: &ZoomGeometry,
         page: u32,
@@ -365,11 +460,11 @@ impl ZoomTileCache {
         off_x: i32,
         off_y: i32,
         buf: &mut PixelBuffer<'_>,
-        lut: &[u8; 256],
+        tone: impl Into<Tone<'a>>,
         fit_gray: (&[u8], u32, u32),
     ) -> usize {
         let (fit_gray, fw, fh) = fit_gray;
-        let lut = &PixelLut::new(lut);
+        let ex = Expander::new(tone.into());
         let bw = buf.width() as i32;
         let bh = buf.height() as i32;
         let (fw, fh) = (fw as usize, fh as usize);
@@ -379,7 +474,7 @@ impl ZoomTileCache {
             && off_x + bw <= geo.content_w as i32
             && off_y + bh <= geo.content_h as i32;
         if !inside {
-            fill_bg(buf.bytes_mut(), lut);
+            fill_bg_px(buf.bytes_mut(), ex.bg());
         }
         // Content x → fit x, per window column, computed once (fixed point is not worth it here).
         let sx: Vec<usize> = (0..bw)
@@ -412,7 +507,7 @@ impl ZoomTileCache {
                 for y in y0..y1 {
                     let s = ((y - r.y) as usize) * (r.w as usize) + (x0 - r.x) as usize;
                     let d = (((y - off_y) * bw + (x0 - off_x)) as usize) * 4;
-                    expand_row(&bytes[s..s + n], &mut dst[d..d + n * 4], lut);
+                    ex.row(&bytes[s..s + n], &mut dst[d..d + n * 4], x0, y);
                 }
                 continue;
             }
@@ -429,7 +524,7 @@ impl ZoomTileCache {
                     row.resize(n, 255); // no fit page to borrow from: page white
                 }
                 let d = (((y - off_y) * bw + (x0 - off_x)) as usize) * 4;
-                expand_row(&row, &mut dst[d..d + n * 4], lut);
+                ex.row(&row, &mut dst[d..d + n * 4], x0, y);
             }
         }
         missing
